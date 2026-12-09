@@ -1,1 +1,1 @@
-This is an app I developed/am developing for my locally hosted models, it functions sort of like a dashboard for you to manage additional tools and functions for your models, it connects to MCPs and allows you to configure them from the dashboard. It is currently limited to my MCPs for full fuctionality as this app was developed by me and for me.
+A customizable MCP management platform with native interfaces for specialized integrations.
