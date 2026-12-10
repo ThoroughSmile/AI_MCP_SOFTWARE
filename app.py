@@ -149,6 +149,28 @@ def load_config() -> dict[str, Any]:
             server.setdefault("disabled_tools", [])
             server.setdefault("lmstudio_key", server.get("id", ""))
             server.setdefault("lmstudio_registered", False)
+
+            # Migrate simple npm scripts such as "node server.mjs" to direct
+            # Node launch on Windows. This avoids npm.cmd during MCP handshakes.
+            if os.name == "nt":
+                command_name = Path(str(server.get("command", ""))).name.casefold()
+                args = server.get("args", [])
+                cwd_value = str(server.get("cwd", "")).strip()
+                if command_name in {"npm", "npm.cmd"} and isinstance(args, list) and len(args) == 2 and args[0] == "run" and cwd_value:
+                    try:
+                        project_dir = Path(cwd_value).expanduser()
+                        package_path = project_dir / "package.json"
+                        package = json.loads(package_path.read_text(encoding="utf-8")) if package_path.is_file() else {}
+                        scripts = package.get("scripts", {}) if isinstance(package, dict) else {}
+                        script = scripts.get(str(args[1]), "") if isinstance(scripts, dict) else ""
+                        direct_node = re.fullmatch(r"""\\s*node(?:\\.exe)?\\s+(['"]?)([^'"\\s]+)\\1\\s*""", script.strip(), re.IGNORECASE) if isinstance(script, str) else None
+                        if direct_node and (project_dir / direct_node.group(2)).is_file():
+                            server["command"] = "node"
+                            server["args"] = [direct_node.group(2)]
+                            changed = True
+                            log("INFO", f"Migrated '{server.get('name', server.get('id', 'MCP'))}' from npm to direct Node launch.")
+                    except (OSError, ValueError, json.JSONDecodeError):
+                        pass
         if "integration_settings" in data:
             # Keep alpha preferences for reference, but do not treat them as built-in integrations.
             data.setdefault("legacy_integration_settings", data.pop("integration_settings"))
