@@ -1372,7 +1372,7 @@ def add_npm_package_mcp(payload: dict[str, Any]) -> dict[str, Any]:
             )
         except Exception as exc:
             raise ValueError(f"Could not check the Node.js version required by the official Filesystem MCP: {exc}") from exc
-        version_match = re.search(r"v?(\\d+)\\.", node_version.stdout.strip())
+        version_match = re.search(r"v?(\d+)\.", node_version.stdout.strip())
         if node_version.returncode != 0 or not version_match or int(version_match.group(1)) < 24:
             installed = node_version.stdout.strip() or "unknown"
             raise ValueError(f"The official Filesystem MCP requires Node.js 24 or later. Detected {installed}. Update Node.js before adding this server.")
