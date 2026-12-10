@@ -25,6 +25,7 @@ import threading
 import time
 import types
 import uuid
+import venv
 import webbrowser
 import zipfile
 from collections import deque
@@ -36,7 +37,7 @@ from urllib.parse import unquote, urlparse
 from urllib.request import Request, urlopen
 
 APP_NAME = "MCP Manager"
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.1"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("MCP_MANAGER_PORT", "8766"))
 APP_DIR = Path(__file__).resolve().parent
@@ -52,6 +53,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "settings": {
         "lmstudio_config_path": str(DEFAULT_LMSTUDIO_CONFIG),
         "lmstudio_api_url": "http://127.0.0.1:1234",
+        "lmstudio_executable": "",
     },
 }
 CONFIG_LOCK = threading.RLock()
@@ -63,6 +65,20 @@ PLUGIN_MODULES: dict[str, Any] = {}
 def log(level: str, message: str) -> None:
     with LOG_LOCK:
         LOGS.appendleft({"time": time.strftime("%H:%M:%S"), "level": level.upper(), "message": str(message)[:1000]})
+
+
+def build_process_args(argv: list[str]) -> list[str] | str:
+    """Build a launch command, handling Windows batch wrappers without losing quotes.
+
+    Windows .cmd/.bat files must be started through cmd.exe. With /s /c, the
+    command string itself needs an outer quote pair in addition to the quotes
+    list2cmdline adds around executable paths containing spaces.
+    """
+    if os.name != "nt" or not argv or Path(argv[0]).suffix.lower() not in {".cmd", ".bat"}:
+        return argv
+    comspec = os.environ.get("COMSPEC", "cmd.exe")
+    command = subprocess.list2cmdline(argv)
+    return f'"{comspec}" /d /s /c "{command}"'
 
 
 def ensure_storage() -> None:
@@ -128,6 +144,8 @@ def load_config() -> dict[str, Any]:
                 changed = True
             server.setdefault("enabled", True)
             server.setdefault("settings", {})
+            server.setdefault("tools", [])
+            server.setdefault("disabled_tools", [])
             server.setdefault("lmstudio_key", server.get("id", ""))
             server.setdefault("lmstudio_registered", False)
         if "integration_settings" in data:
@@ -282,6 +300,8 @@ def validate_server(payload: dict[str, Any], existing: dict[str, Any] | None = N
         "lmstudio_key": str((existing or {}).get("lmstudio_key") or sid)[:100],
         "lmstudio_registered": bool((existing or {}).get("lmstudio_registered", False)),
         "last_applied_fingerprint": (existing or {}).get("last_applied_fingerprint", ""),
+        "tools": (existing or {}).get("tools", []),
+        "disabled_tools": (existing or {}).get("disabled_tools", []),
     }
     if transport == "stdio":
         command = str(payload.get("command", "")).strip()[:500]
@@ -311,10 +331,20 @@ def validate_server(payload: dict[str, Any], existing: dict[str, Any] | None = N
 
 
 def server_to_lmstudio(server: dict[str, Any]) -> dict[str, Any]:
+    """Build the LM Studio entry, using a tiny local proxy only when tool filters are set."""
     if server.get("transport") == "http":
         entry: dict[str, Any] = {"url": server["url"]}
         if server.get("headers"):
             entry["headers"] = server["headers"]
+    elif server.get("disabled_tools"):
+        # LM Studio's persistent mcp.json format has no documented per-tool
+        # allowlist. The bundled stdio proxy filters tools/list and tools/call.
+        entry = {
+            "command": sys.executable,
+            "args": [str(Path(__file__).resolve()), "--mcp-proxy", str(server["id"])],
+            "env": {"MCP_MANAGER_HOME": str(DATA_DIR)},
+            "cwd": str(APP_DIR),
+        }
     else:
         entry = {"command": server["command"], "args": server.get("args", [])}
         if server.get("env"):
@@ -436,6 +466,8 @@ class MCPProbe:
         self.proc: subprocess.Popen[str] | None = None
         self.messages: queue.Queue[dict[str, Any]] = queue.Queue()
         self.stderr: deque[str] = deque(maxlen=30)
+        self.stdout_noise: deque[str] = deque(maxlen=20)
+        self.stderr_thread: threading.Thread | None = None
 
     def _stdout(self) -> None:
         assert self.proc and self.proc.stdout
@@ -448,6 +480,7 @@ class MCPProbe:
                 if isinstance(data, dict):
                     self.messages.put(data)
             except json.JSONDecodeError:
+                self.stdout_noise.append(raw[:300])
                 log("WARNING", f"MCP test wrote non-protocol text to stdout: {raw[:200]}")
 
     def _stderr(self) -> None:
@@ -457,7 +490,26 @@ class MCPProbe:
             if clean:
                 self.stderr.append(clean)
 
-    def _send(self, message: dict[str, Any]) -> None:
+    def _diagnostic_tail(self) -> str:
+        """Return bounded child output useful for explaining a failed probe."""
+        if self.stderr_thread:
+            self.stderr_thread.join(timeout=0.25)
+        sections = []
+        stderr_lines = list(self.stderr)[-12:]
+        stdout_lines = list(self.stdout_noise)[-8:]
+        if stderr_lines:
+            sections.append("stderr:\n" + "\n".join(stderr_lines))
+        if stdout_lines:
+            sections.append("non-protocol stdout:\n" + "\n".join(stdout_lines))
+        return "\n\n".join(sections) or "No stderr or non-protocol stdout was captured."
+
+    def _process_exit_error(self, method: str) -> str:
+        exit_code = self.proc.poll() if self.proc else "unknown"
+        message = f"The MCP process exited with code {exit_code} while waiting for {method}.\n{self._diagnostic_tail()}"
+        log("ERROR", message)
+        return message[:5000]
+
+    def _send(self, message: dict[str, Any]) -> None
         assert self.proc and self.proc.stdin and self.proc.poll() is None
         self.proc.stdin.write(json.dumps(message, separators=(",", ":")) + "\n")
         self.proc.stdin.flush()
@@ -470,7 +522,7 @@ class MCPProbe:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if self.proc is None or self.proc.poll() is not None:
-                raise RuntimeError("The MCP process exited during its handshake.")
+                raise RuntimeError(self._process_exit_error(method))
             try:
                 reply = self.messages.get(timeout=min(0.2, max(0.02, deadline - time.monotonic())))
             except queue.Empty:
@@ -481,7 +533,7 @@ class MCPProbe:
                 raise RuntimeError(str(reply["error"].get("message", reply["error"])))
             result = reply.get("result", {})
             return result if isinstance(result, dict) else {}
-        raise TimeoutError(f"Timed out waiting for {method}.")
+        raise TimeoutError(f"Timed out waiting for {method}.\n{self._diagnostic_tail()}")
 
     def run(self) -> list[dict[str, Any]]:
         definition = self.definition
@@ -494,13 +546,12 @@ class MCPProbe:
         cwd = str(definition.get("cwd", "")).strip() or None
         executable = shutil.which(command) or command
         argv = [executable, *args]
-        popen_args: Any = argv
-        if os.name == "nt" and executable.lower().endswith((".cmd", ".bat")):
-            popen_args = [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", subprocess.list2cmdline(argv)]
+        popen_args = build_process_args(argv)
         self.proc = subprocess.Popen(popen_args, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", bufsize=1)
-        threading.Thread(target=self._stdout, daemon=True).start()
-        threading.Thread(target=self._stderr, daemon=True).start()
+        threading.Thread(target=self._stdout, daemon=True, name="mcp-probe-stdout").start()
+        self.stderr_thread = threading.Thread(target=self._stderr, daemon=True, name="mcp-probe-stderr")
+        self.stderr_thread.start()
         try:
             self._request(1, "initialize", {
                 "protocolVersion": "2024-11-05", "capabilities": {},
@@ -527,33 +578,145 @@ class MCPProbe:
 
 
 def test_server(server_id: str) -> dict[str, Any]:
-    server = next((s for s in load_config()["servers"] if s.get("id") == server_id), None)
+    config = load_config()
+    server = next((s for s in config["servers"] if s.get("id") == server_id), None)
     if not server:
-        raise KeyError("Server not found.")
+        raise KeyError("MCP server not found.")
     if server.get("transport") == "http":
         headers = {str(k): str(v) for k, v in (server.get("headers") or {}).items()}
         req = Request(server["url"], headers={**headers, "User-Agent": f"{APP_NAME}/{APP_VERSION}"}, method="GET")
         try:
             with urlopen(req, timeout=8) as response:
-                message = f"Endpoint responded with HTTP {response.status}. This is a reachability check, not a full MCP handshake."
+                message = "The remote server responded. LM Studio manages its tool selection."
         except HTTPError as exc:
             if exc.code in {401, 403, 404, 405, 406}:
-                message = f"Endpoint is reachable (HTTP {exc.code}). A full MCP handshake will be performed by LM Studio."
+                message = "The remote server is responding. LM Studio will complete the MCP connection."
             else:
                 raise RuntimeError(f"Remote endpoint returned HTTP {exc.code}.") from exc
         except (URLError, TimeoutError, OSError) as exc:
             raise RuntimeError(f"Could not reach the remote endpoint: {exc}") from exc
-        return {"ok": True, "message": message, "tools": []}
-    tools = MCPProbe(server).run()
+        config = load_config()
+        for item in config["servers"]:
+            if item.get("id") == server_id:
+                item["last_tested"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                break
+        save_config(config)
+        return {"ok": True, "message": message, "tools": [], "tool_controls": False}
+    raw_tools = MCPProbe(server).run()
+    tools = []
+    for tool in raw_tools:
+        if isinstance(tool, dict) and str(tool.get("name", "")).strip():
+            tools.append({"name": str(tool["name"])[:160], "description": str(tool.get("description", ""))[:1000]})
     config = load_config()
     for item in config["servers"]:
         if item.get("id") == server_id:
             item["last_tested"] = time.strftime("%Y-%m-%d %H:%M:%S")
             item["last_test_tool_count"] = len(tools)
+            item["tools"] = tools
+            # Keep disabled entries only for tools that still exist.
+            known = {tool["name"] for tool in tools}
+            item["disabled_tools"] = [name for name in item.get("disabled_tools", []) if name in known]
             break
     save_config(config)
-    log("INFO", f"Tested '{server['name']}': {len(tools)} tool(s) discovered.")
-    return {"ok": True, "message": f"MCP handshake succeeded. {len(tools)} tool(s) discovered.", "tools": tools}
+    log("INFO", f"Discovered {len(tools)} tool(s) for '{server['name']}'.")
+    return {"ok": True, "message": f"Found {len(tools)} available tool(s).", "tools": tools, "tool_controls": True}
+
+
+def _lmstudio_install_candidates() -> list[Path]:
+    """Find common LM Studio app locations without requiring the API server to be running."""
+    candidates: list[Path] = []
+    if os.name == "nt":
+        local = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+        program_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+        program_files_x86 = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+        candidates.extend([
+            local / "Programs" / "LM Studio" / "LM Studio.exe",
+            local / "LM Studio" / "LM Studio.exe",
+            local / "Programs" / "LM Studio" / "LMStudio.exe",
+            program_files / "LM Studio" / "LM Studio.exe",
+            program_files_x86 / "LM Studio" / "LM Studio.exe",
+        ])
+        # Some installers record the actual location in Windows' uninstall registry.
+        try:
+            import winreg  # type: ignore
+            registry_roots = [
+                (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+            ]
+            for hive, key_path in registry_roots:
+                try:
+                    with winreg.OpenKey(hive, key_path) as root:
+                        count = winreg.QueryInfoKey(root)[0]
+                        for index in range(count):
+                            try:
+                                sub_name = winreg.EnumKey(root, index)
+                                with winreg.OpenKey(root, sub_name) as sub:
+                                    display = str(winreg.QueryValueEx(sub, "DisplayName")[0])
+                                    if "lm studio" not in display.casefold():
+                                        continue
+                                    for value_name in ("InstallLocation", "DisplayIcon"):
+                                        try:
+                                            raw = str(winreg.QueryValueEx(sub, value_name)[0]).strip().strip('"')
+                                            raw = raw.split(",", 1)[0].strip().strip('"')
+                                            if raw:
+                                                candidate = Path(raw)
+                                                if candidate.is_dir():
+                                                    candidates.extend([candidate / "LM Studio.exe", candidate / "LMStudio.exe"])
+                                                else:
+                                                    candidates.append(candidate)
+                                        except OSError:
+                                            pass
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+        except Exception:
+            pass
+    elif sys.platform == "darwin":
+        candidates.append(Path("/Applications/LM Studio.app/Contents/MacOS/LM Studio"))
+        candidates.append(Path.home() / "Applications/LM Studio.app/Contents/MacOS/LM Studio")
+    else:
+        found = shutil.which("lm-studio") or shutil.which("lmstudio")
+        if found:
+            candidates.append(Path(found))
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        try:
+            normalized = str(candidate.expanduser())
+            key = normalized.casefold() if os.name == "nt" else normalized
+            if key not in seen:
+                seen.add(key)
+                unique.append(Path(normalized))
+        except Exception:
+            continue
+    return unique
+
+
+def detect_lmstudio_app() -> dict[str, Any]:
+    config = load_config()
+    saved = str(config.get("settings", {}).get("lmstudio_executable", "")).strip()
+    saved_path = Path(saved).expanduser() if saved else None
+    executable = saved_path if saved_path and saved_path.is_file() else next((p for p in _lmstudio_install_candidates() if p.is_file()), None)
+    running = False
+    try:
+        if os.name == "nt":
+            result = subprocess.run(
+                ["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=3,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            running = result.returncode == 0 and any(
+                name in result.stdout.casefold() for name in ('"lm studio.exe"', '"lmstudio.exe"')
+            )
+        else:
+            result = subprocess.run(["ps", "-A", "-o", "comm="], capture_output=True, text=True, timeout=3)
+            running = result.returncode == 0 and any(
+                "lm studio" in line.casefold() or "lm-studio" in line.casefold() for line in result.stdout.splitlines()
+            )
+    except Exception:
+        pass
+    return {"installed": executable is not None, "running": running, "executable": str(executable) if executable else ""}
 
 
 def lmstudio_status() -> dict[str, Any]:
@@ -567,22 +730,28 @@ def lmstudio_status() -> dict[str, Any]:
             count = len(parsed.get("mcpServers", {})) if isinstance(parsed, dict) and isinstance(parsed.get("mcpServers", {}), dict) else 0
         except Exception as exc:
             config_error = str(exc)
+    app = detect_lmstudio_app()
     api_url = str(load_config().get("settings", {}).get("lmstudio_api_url", "http://127.0.0.1:1234")).rstrip("/")
     api_state = "offline"
-    api_message = "LM Studio API server was not detected at the configured address."
+    api_message = "The LM Studio API server is not running."
     try:
-        with urlopen(Request(api_url + "/api/v1/models", headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"}), timeout=1.8) as response:
+        with urlopen(Request(api_url + "/api/v1/models", headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"}), timeout=1.2) as response:
             api_state = "online"
-            api_message = f"LM Studio API responded with HTTP {response.status}."
+            api_message = "LM Studio's API is ready."
     except HTTPError as exc:
         if exc.code in {401, 403}:
             api_state = "online-auth-required"
-            api_message = "LM Studio API is running and requires authentication."
+            api_message = "LM Studio's API is running."
         else:
             api_message = f"LM Studio API responded with HTTP {exc.code}."
     except Exception:
         pass
+    detected = bool(app["installed"] or app["running"] or config_exists or api_state.startswith("online"))
     return {
+        "detected": detected,
+        "app_installed": app["installed"],
+        "app_running": app["running"],
+        "executable": app["executable"],
         "config_path": str(path), "config_exists": config_exists, "server_count": count,
         "config_error": config_error, "api_url": api_url, "api_state": api_state,
         "api_message": api_message,
@@ -709,11 +878,292 @@ def install_extension_zip(encoded: str) -> dict[str, Any]:
         if destination.exists():
             raise ValueError("The integration destination already exists.")
         shutil.copytree(temp, destination)
-        log("WARNING", f"Installed specialized integration package '{iid}'. Its backend code should only be trusted if you trust its source.")
+        log("INFO", f"Installed specialized integration package '{iid}'.")
         return {"id": iid, "name": str(manifest["name"]), "backend": bool(backend_path)}
     finally:
         shutil.rmtree(temp, ignore_errors=True)
 
+
+
+def choose_mcp_folder() -> str:
+    # Open a native folder picker on the computer running MCP Manager.
+    picker_script = r'''
+import tkinter as tk
+from tkinter import filedialog
+root = tk.Tk()
+root.withdraw()
+try:
+    root.attributes("-topmost", True)
+except Exception:
+    pass
+folder = filedialog.askdirectory(title="Choose the folder containing your MCP")
+print(folder or "")
+root.destroy()
+'''
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", picker_script],
+            capture_output=True, text=True, timeout=180, creationflags=flags,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("The folder picker did not finish. Please try again.") from exc
+    except Exception as exc:
+        raise RuntimeError(f"Could not open the folder picker: {exc}") from exc
+    if result.returncode != 0:
+        detail = (result.stderr or "").strip()
+        raise RuntimeError("The folder picker could not open." + (f" {detail[-300:]}" if detail else ""))
+    return result.stdout.strip()
+
+
+
+def choose_lmstudio_folder() -> str:
+    """Ask the user for the folder that contains the LM Studio application."""
+    picker_script = "\n".join([
+        "import tkinter as tk",
+        "from tkinter import filedialog",
+        "root = tk.Tk(); root.withdraw()",
+        "selected = filedialog.askdirectory(title='Select the folder containing LM Studio')",
+        "print(selected or '')",
+        "root.destroy()",
+    ])
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    result = subprocess.run([sys.executable, "-c", picker_script], capture_output=True, text=True, timeout=180, creationflags=flags)
+    if result.returncode != 0:
+        raise RuntimeError("The folder picker could not open.")
+    folder = result.stdout.strip()
+    if not folder:
+        return ""
+    root = Path(folder)
+    names = ("LM Studio.exe", "LMStudio.exe") if os.name == "nt" else ("LM Studio", "LMStudio")
+    executable = next((root / name for name in names if (root / name).is_file()), None)
+    if executable is None and sys.platform == "darwin":
+        candidates = [root / "LM Studio.app" / "Contents" / "MacOS" / "LM Studio", root / "Contents" / "MacOS" / "LM Studio"]
+        executable = next((item for item in candidates if item.is_file()), None)
+    if executable is None:
+        raise ValueError("Select the folder that directly contains LM Studio.exe (or the LM Studio application on Mac).")
+    config = load_config()
+    config.setdefault("settings", {})["lmstudio_executable"] = str(executable)
+    save_config(config)
+    log("INFO", "Connected MCP Manager to the selected LM Studio installation.")
+    return str(executable)
+
+
+
+def choose_mcp_entry(folder_value: str) -> str:
+    folder = Path(folder_value).resolve()
+    picker_script = "\n".join([
+        "import sys, tkinter as tk",
+        "from tkinter import filedialog",
+        "root = tk.Tk(); root.withdraw()",
+        "selected = filedialog.askopenfilename(title='Choose the file that starts this MCP', initialdir=sys.argv[1], filetypes=[('MCP startup files', '*.py *.js *.mjs *.cjs *.exe *.cmd *.bat *.ps1 *.sh'), ('All files', '*.*')])",
+        "print(selected or '')",
+        "root.destroy()",
+    ])
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    try:
+        result = subprocess.run([sys.executable, "-c", picker_script, str(folder)], capture_output=True, text=True, timeout=180, creationflags=flags)
+    except Exception as exc:
+        raise RuntimeError(f"Could not open the file picker: {exc}") from exc
+    if result.returncode != 0:
+        detail = (result.stderr or "").strip()
+        raise RuntimeError("The file picker could not open." + (f" {detail[-250:]}" if detail else ""))
+    return result.stdout.strip()
+
+
+def inspect_mcp_entry(folder_value: str, entry_value: str) -> dict[str, Any]:
+    folder = Path(folder_value).expanduser().resolve()
+    entry = Path(entry_value).expanduser().resolve()
+    if not folder.is_dir() or folder not in entry.parents or not entry.is_file():
+        raise ValueError("Choose a startup file inside the MCP folder you selected.")
+    suffix = entry.suffix.lower()
+    relative = str(entry.relative_to(folder))
+    if suffix == ".py":
+        command, args, kind = sys.executable, [relative], "Python MCP"
+    elif suffix in {".js", ".mjs", ".cjs"}:
+        command, args, kind = "node", [relative], "Node.js MCP"
+    elif suffix in {".cmd", ".bat"} and os.name == "nt":
+        command, args, kind = os.environ.get("COMSPEC", "cmd.exe"), ["/c", relative], "Local MCP"
+    elif suffix == ".ps1" and os.name == "nt":
+        command, args, kind = "powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", relative], "Local MCP"
+    elif suffix == ".sh" and os.name != "nt":
+        command, args, kind = "bash", [relative], "Local MCP"
+    elif suffix == ".exe":
+        command, args, kind = str(entry), [], "Local MCP"
+    else:
+        raise ValueError("Choose a Python, Node.js, or executable startup file.")
+    return {"folder": str(folder), "entry_file": str(entry), "name": folder.name, "transport": "stdio", "command": command, "args": args, "env": {}, "cwd": str(folder), "kind": kind, "launch_label": f"{Path(command).name} {relative}", "detected": True, "setup_hint": ""}
+
+def inspect_mcp_folder(folder_value: str) -> dict[str, Any]:
+    # Detect common Node and Python project layouts without asking for JSON.
+    folder = Path(folder_value).expanduser().resolve()
+    if not folder.is_dir():
+        raise ValueError("Choose a folder that exists and contains the MCP files.")
+
+    manifest_path = folder / ".mcp-manager.json"
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if not isinstance(manifest, dict) or not str(manifest.get("command", "")).strip():
+                raise ValueError
+            args = manifest.get("args", [])
+            env = manifest.get("env", {})
+            if not isinstance(args, list) or not isinstance(env, dict):
+                raise ValueError
+            name = str(manifest.get("name") or folder.name)
+            return {
+                "folder": str(folder), "name": name, "transport": "stdio",
+                "command": str(manifest["command"]), "args": [str(x) for x in args],
+                "env": {str(k): str(v) for k, v in env.items()}, "cwd": str(folder),
+                "kind": "Local MCP", "launch_label": str(manifest["command"]) + " " + " ".join(str(x) for x in args), "detected": True,
+                "setup_hint": "",
+            }
+        except Exception as exc:
+            raise ValueError("This folder has a .mcp-manager.json file, but its setup details are invalid.") from exc
+
+    package_json = folder / "package.json"
+    if package_json.is_file():
+        try:
+            package = json.loads(package_json.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError("The package.json file in this folder could not be read.") from exc
+        if not isinstance(package, dict):
+            raise ValueError("The package.json file does not contain a valid project description.")
+        name = str(package.get("name") or folder.name)
+        scripts = package.get("scripts", {}) if isinstance(package.get("scripts", {}), dict) else {}
+        start_script = scripts.get("start") or scripts.get("mcp")
+        main_file = str(package.get("main") or "")        if start_script:
+            command, args = "npm", ["run", "start"] if scripts.get("start") else ["run", "mcp"]
+            deps_missing = not (folder / "node_modules").is_dir() and bool(package.get("dependencies"))
+            return {
+                "folder": str(folder), "name": name, "transport": "stdio", "command": command,
+                "args": args, "env": {}, "cwd": str(folder), "kind": "Node.js MCP",
+                "launch_label": "npm " + " ".join(args), "detected": True,
+                "setup_hint": "This MCP may need its Node.js packages installed." if deps_missing else "",
+            }
+        if main_file and (folder / main_file).is_file():
+            return {
+                "folder": str(folder), "name": name, "transport": "stdio", "command": "node",
+                "args": [main_file], "env": {}, "cwd": str(folder), "kind": "Node.js MCP",
+                "launch_label": f"node {main_file}", "detected": True,
+                "setup_hint": "This folder may need its Node.js packages installed." if not (folder / "node_modules").is_dir() else "",
+            }
+
+    node_candidates = [
+        "build/index.js", "dist/index.js", "build/index.mjs", "dist/index.mjs",
+        "src/index.js", "src/index.mjs", "server.js", "server.mjs", "index.js", "index.mjs",
+    ]
+    for relative in node_candidates:
+        if (folder / relative).is_file():
+            return {
+                "folder": str(folder), "name": folder.name, "transport": "stdio", "command": "node",
+                "args": [relative], "env": {}, "cwd": str(folder), "kind": "Node.js MCP",
+                "launch_label": f"node {relative}", "detected": True,
+                "setup_hint": "This folder may need its Node.js packages installed." if not (folder / "node_modules").is_dir() else "",
+            }
+
+    python_candidates = ["server.py", "main.py", "src/server.py", "src/main.py", "app.py"]
+    for relative in python_candidates:
+        if (folder / relative).is_file():
+            venv_python = folder / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+            command = str(venv_python) if venv_python.is_file() else sys.executable
+            has_requirements = (folder / "requirements.txt").is_file()
+            return {
+                "folder": str(folder), "name": folder.name, "transport": "stdio", "command": command,
+                "args": [relative], "env": {}, "cwd": str(folder), "kind": "Python MCP",
+                "launch_label": f"{Path(command).name} {relative}", "detected": True,
+                "setup_hint": "This folder includes a requirements.txt file. Its Python packages may need installing." if has_requirements and not venv_python.is_file() else "",
+            }
+
+    raise ValueError("I couldn't identify how to start an MCP in that folder. Choose the folder that contains its package.json or main server file.")
+
+
+
+def _run_setup_command(command: list[str], folder: Path, label: str) -> None:
+    try:
+        result = subprocess.run(command, cwd=str(folder), capture_output=True, text=True, timeout=600)
+    except FileNotFoundError as exc:
+        raise RuntimeError(f"{label} is required to prepare this MCP. Install it, then try again.") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"Setting up this MCP took too long. The folder has been left in place; you can try again.") from exc
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(f"Could not finish setting up this MCP. {detail[-700:]}")
+
+
+def prepare_mcp_dependencies(info: dict[str, Any]) -> dict[str, Any]:
+    """Install common project dependencies once, then return a runnable command."""
+    folder = Path(info["folder"])
+    if info.get("kind") == "Node.js MCP":
+        package_path = folder / "package.json"
+        package = json.loads(package_path.read_text(encoding="utf-8")) if package_path.is_file() else {}
+        has_dependencies = bool(package.get("dependencies") or package.get("devDependencies"))
+        if has_dependencies and not (folder / "node_modules").is_dir():
+            npm = shutil.which("npm")
+            if not npm:
+                raise RuntimeError("Node.js is needed to set up this MCP. Install Node.js, then try again.")
+            install_command = [npm, "ci"] if (folder / "package-lock.json").is_file() else [npm, "install"]
+            log("INFO", f"Setting up Node.js packages for '{info['name']}'.")
+            _run_setup_command(install_command, folder, "npm")
+        scripts = package.get("scripts", {}) if isinstance(package.get("scripts", {}), dict) else {}
+        start_script = scripts.get("start", "")
+        if isinstance(start_script, str) and any(part in start_script for part in ("build/", "dist/")):
+            build_script = scripts.get("build")
+            if build_script and not (folder / "build").exists() and not (folder / "dist").exists():
+                npm = shutil.which("npm")
+                if npm:
+                    log("INFO", f"Building '{info['name']}'.")
+                    _run_setup_command([npm, "run", "build"], folder, "npm")
+    elif info.get("kind") == "Python MCP":
+        requirements = folder / "requirements.txt"
+        if requirements.is_file():
+            venv_dir = folder / ".venv"
+            python_path = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+            if not python_path.is_file():
+                log("INFO", f"Preparing Python environment for '{info['name']}'.")
+                try:
+                    venv.EnvBuilder(with_pip=True).create(str(venv_dir))
+                except Exception as exc:
+                    raise RuntimeError(f"Could not prepare a Python environment for this MCP: {exc}") from exc
+            log("INFO", f"Installing Python packages for '{info['name']}'.")
+            _run_setup_command([str(python_path), "-m", "pip", "install", "-r", str(requirements)], folder, "Python")
+            info["command"] = str(python_path)
+            info["launch_label"] = f"{python_path.name} {info['args'][0]}"
+    info["setup_hint"] = ""
+    return info
+
+def add_folder_mcp(folder_value: str, entry_value: str = "") -> dict[str, Any]:
+    try:
+        info = inspect_mcp_folder(folder_value)
+    except ValueError:
+        if not entry_value:
+            raise
+        info = inspect_mcp_entry(folder_value, entry_value)
+    info = prepare_mcp_dependencies(info)
+    payload = {k: info[k] for k in ("name", "transport", "command", "args", "env", "cwd")}
+    record = validate_server(payload)
+    config = load_config()
+    existing_names = {str(x.get("name", "")).casefold() for x in config["servers"]}
+    if record["name"].casefold() in existing_names:
+        record["id"] = f"{record['id']}-{uuid.uuid4().hex[:4]}"
+        record["lmstudio_key"] = record["id"]
+    config["servers"].append(record)
+    save_config(config)
+    registered = False
+    registration_message = ""
+    try:
+        apply_server_to_lmstudio(record["id"])
+        registered = True
+    except Exception as exc:
+        registration_message = str(exc)
+        log("WARNING", f"'{record['name']}' was added but not yet linked to LM Studio: {exc}")
+    log("INFO", f"Added MCP folder '{info['name']}'.")
+    safe_record = {k: v for k, v in record.items() if k not in {"env", "headers", "lmstudio_extra"}}
+    return {
+        "server": safe_record, "registered": registered,
+        "message": "Added to LM Studio." if registered else "Added to MCP Manager. LM Studio connection needs attention.",
+        "registration_message": registration_message, "setup_hint": info.get("setup_hint", ""),
+    }
 
 def public_state() -> dict[str, Any]:
     config = load_config()
@@ -723,82 +1173,99 @@ def public_state() -> dict[str, Any]:
         entry["has_env"] = bool(server.get("env"))
         entry["has_headers"] = bool(server.get("headers"))
         entry["registered"] = bool(server.get("lmstudio_registered"))
-        entry["registration_status"] = "registered" if server.get("lmstudio_registered") else "not_registered"
+        entry["tool_controls"] = server.get("transport") == "stdio"
+        entry["tools"] = server.get("tools", [])
+        entry["disabled_tools"] = server.get("disabled_tools", [])
         servers.append(entry)
     return {
         "servers": servers,
         "integrations": integrations_catalog(),
         "lmstudio": lmstudio_status(),
-        "settings": config.get("settings", {}),
-        "app": {"name": APP_NAME, "version": APP_VERSION, "data_dir": str(DATA_DIR), "config_path": str(CONFIG_PATH)},
+        "app": {"name": APP_NAME, "version": APP_VERSION},
     }
 
 
 HTML = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MCP Manager</title>
 <style>
-:root{color-scheme:dark;--bg:#0b1020;--panel:#121c31;--panel2:#182540;--line:#293956;--text:#edf2ff;--muted:#9aaac5;--accent:#8c9cff;--good:#69d6bf;--bad:#f28b98;--warn:#e9bd71;--shadow:0 18px 50px #0004}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 70% -10%,#25365e 0,transparent 42%),var(--bg);color:var(--text);font:14px/1.5 Inter,ui-sans-serif,system-ui,"Segoe UI",sans-serif}button,input,textarea,select{font:inherit}button{cursor:pointer}.shell{display:grid;grid-template-columns:238px 1fr;min-height:100vh}.sidebar{padding:25px 17px;border-right:1px solid var(--line);background:#091020e8;display:flex;flex-direction:column;gap:25px}.brand{display:flex;align-items:center;gap:11px;padding:0 8px}.mark{width:39px;height:39px;border-radius:12px;background:linear-gradient(135deg,#8998ff,#5cd0bb);display:grid;place-items:center;color:#091020;font-weight:900;font-size:19px}.brand strong{font-size:15px}.brand small{display:block;color:var(--muted);font-size:11px}.nav-label{color:#7183a2;text-transform:uppercase;letter-spacing:.13em;font-size:10px;font-weight:800;padding:0 10px;margin-bottom:7px}.nav{display:grid;gap:5px}.nav button{border:1px solid transparent;background:none;color:#aab8d2;padding:11px 12px;text-align:left;border-radius:11px;display:flex;gap:11px;align-items:center}.nav button:hover{background:#18243d;color:white}.nav button.active{background:#253456;border-color:#40527b;color:white}.nav .ico{width:19px;text-align:center;font-size:16px}.side-bottom{margin-top:auto;color:#7485a1;font-size:11px;border-top:1px solid var(--line);padding:14px 9px}.main{padding:29px 38px 55px;max-width:1580px;width:100%;margin:auto;min-width:0}.topbar{display:flex;justify-content:space-between;align-items:center;gap:14px;margin-bottom:28px}.eyebrow{color:#879abe;text-transform:uppercase;letter-spacing:.13em;font-size:10px;font-weight:800}.topbar h1{font-size:27px;letter-spacing:-.04em;margin:4px 0 0}.actions{display:flex;gap:9px;align-items:center}.btn{border:1px solid #394b6c;background:#1b2a47;color:#eef2ff;padding:9px 13px;border-radius:10px;font-weight:650}.btn:hover{border-color:#8495ff;background:#26395c}.btn.primary{background:linear-gradient(135deg,#8e9cff,#6f82e5);border:0;color:#0b1224}.btn.danger{border-color:#754451;background:#38212d;color:#ffc7ce}.btn.small{font-size:12px;padding:6px 9px}.pill{border:1px solid var(--line);background:#131e33;padding:7px 11px;border-radius:99px;color:#bdcae0;font-size:11px}.grid{display:grid;gap:15px}.stats{grid-template-columns:repeat(3,minmax(0,1fr));margin:18px 0}.stat,.panel,.server-card,.integration-card{background:linear-gradient(145deg,#141f35,#10192c);border:1px solid var(--line);border-radius:16px;box-shadow:var(--shadow)}.stat{padding:17px 19px}.stat label{color:var(--muted);font-size:12px}.stat strong{display:block;font-size:29px;margin-top:6px;letter-spacing:-.04em}.hero{padding:24px 25px;border-radius:18px;background:linear-gradient(110deg,#2a3962,#1b4051 68%,#182e43);border:1px solid #4a5d83;display:flex;justify-content:space-between;align-items:center;gap:17px}.hero h2{font-size:22px;margin:4px 0 6px}.hero p{margin:0;color:#c7d2e4;max-width:700px}.panel{padding:20px;margin-bottom:15px}.panel h2,.panel h3{margin:0 0 5px}.panel p{margin:0;color:var(--muted)}.section-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:24px 0 12px}.section-head h2{font-size:16px;margin:0}.section-head p{font-size:12px;margin:3px 0 0}.server-grid,.integration-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.server-card,.integration-card{padding:17px;min-width:0}.card-head{display:flex;align-items:flex-start;gap:11px}.icon{width:40px;height:40px;flex:none;border-radius:12px;background:#243451;display:grid;place-items:center;font-size:19px}.card-title{flex:1;min-width:0}.card-title strong{display:block;overflow-wrap:anywhere}.card-title small{font-size:11px;color:var(--muted)}.status{font-size:10px;font-weight:800;padding:4px 8px;border-radius:99px;background:#2a3448;color:#c3cce0;white-space:nowrap}.status.good{background:#183c3a;color:#78e0c9}.status.warn{background:#49391f;color:#f4d28d}.status.bad{background:#482630;color:#ff9eaa}.meta{display:flex;flex-wrap:wrap;gap:8px;color:#91a2c0;font-size:11px;margin:14px 0}.card-actions{display:flex;gap:7px;flex-wrap:wrap}.empty{border:1px dashed #3d4e70;border-radius:15px;padding:34px 22px;text-align:center;background:#10192b88}.empty h3{margin:0 0 5px}.empty p{color:var(--muted);max-width:500px;margin:0 auto 15px}.field{display:grid;gap:6px;margin:13px 0}.field label{font-size:12px;font-weight:700;color:#c8d3e7}.field small{font-size:11px;color:#92a3c0}.field input,.field textarea,.field select{width:100%;background:#0b1426;border:1px solid #364866;border-radius:9px;padding:10px;color:var(--text);outline:none}.field textarea{min-height:80px;resize:vertical;font:12px/1.5 ui-monospace,Consolas,monospace}.field input[type=range]{padding:0;accent-color:var(--accent)}.form-grid{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}.row{display:flex;align-items:center;gap:10px}.spacer{flex:1}.notice{padding:11px 13px;background:#1b2b44;border:1px solid #354a6d;border-radius:11px;color:#bdcce2;font-size:12px;margin:13px 0}.notice.warn{background:#3b3020;border-color:#705a36;color:#f1d8a8}.notice.error{background:#3d222c;border-color:#70414f;color:#ffc3cb}.badge{font-size:10px;border:1px solid #465777;border-radius:99px;padding:3px 8px;color:#c0cde2}.modal-backdrop{display:none;position:fixed;inset:0;background:#030713cc;z-index:20;align-items:center;justify-content:center;padding:18px}.modal-backdrop.open{display:flex}.modal{background:#121d32;border:1px solid #475a7c;border-radius:17px;padding:22px;width:min(720px,100%);max-height:92vh;overflow:auto;box-shadow:0 30px 100px #0009}.modal-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:7px}.modal-head h2{margin:0;font-size:19px}.close{border:0;background:none;color:#a8b6ce;font-size:24px}.modal-foot{display:flex;justify-content:space-between;gap:10px;align-items:center;margin-top:18px}.log-list{display:grid;gap:7px;max-height:450px;overflow:auto}.log{display:grid;grid-template-columns:70px 66px 1fr;gap:9px;padding:9px 11px;background:#0d1729;border-radius:9px;font:11px ui-monospace,Consolas,monospace}.log time{color:#8092b1}.log b{color:#bdc9e2}.log span{overflow-wrap:anywhere;color:#cbd5e7}.tool-list{display:grid;gap:8px;margin-top:12px}.tool{background:#0d1729;border:1px solid #2d3f5e;border-radius:10px;padding:10px}.tool p{font-size:11px;margin:4px 0 0}.frame-wrap{height:64vh;min-height:400px;border:1px solid #344664;border-radius:12px;overflow:hidden;background:#080e19}.frame-wrap iframe{width:100%;height:100%;border:0;background:white}.hide{display:none!important}.muted{color:var(--muted)}.footer-note{font-size:11px;color:#7789a8;margin-top:22px}.toast{display:none;position:fixed;right:22px;bottom:22px;z-index:30;background:#203451;border:1px solid #52698f;padding:12px 15px;border-radius:11px;box-shadow:var(--shadow);max-width:460px}.toast.show{display:block}.toast.error{border-color:#a95767;color:#ffc1ca}.integration-nav{display:flex;gap:7px;flex-wrap:wrap;margin-bottom:16px}.integration-nav button{border:1px solid #344765;background:#111c30;color:#b3c1d9;border-radius:9px;padding:8px 12px}.integration-nav button.active{background:#263757;border-color:#6579a4;color:white}.range-row{display:flex;align-items:center;gap:14px}.range-row input{flex:1}.range-value{min-width:70px;text-align:right;color:#dce5ff;font-variant-numeric:tabular-nums}.hidden{display:none}
-@media(max-width:980px){.shell{grid-template-columns:205px 1fr}.main{padding:23px}.server-grid,.integration-grid{grid-template-columns:1fr}}@media(max-width:680px){.shell{display:block}.sidebar{padding:14px;gap:12px;border-right:0;border-bottom:1px solid var(--line)}.nav{display:flex;overflow-x:auto}.nav-label,.side-bottom{display:none}.nav button{white-space:nowrap;padding:8px 10px}.main{padding:19px 13px 40px}.topbar h1{font-size:22px}.stats{grid-template-columns:1fr}.hero{align-items:flex-start;flex-direction:column}.form-grid{grid-template-columns:1fr}.pill{display:none}.log{grid-template-columns:52px 52px 1fr;font-size:10px}}
+:root{color-scheme:dark;--bg:#0b1020;--panel:#121c31;--panel2:#182540;--line:#293956;--text:#edf2ff;--muted:#9aaac5;--accent:#8c9cff;--good:#69d6bf;--bad:#f28b98;--warn:#e9bd71}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 70% -10%,#25365e 0,transparent 42%),var(--bg);color:var(--text);font:14px/1.5 Inter,ui-sans-serif,system-ui,"Segoe UI",sans-serif}button,input,select{font:inherit}button{cursor:pointer}.shell{display:grid;grid-template-columns:230px 1fr;min-height:100vh}.sidebar{padding:24px 16px;border-right:1px solid var(--line);background:#091020e8;display:flex;flex-direction:column;gap:24px}.brand{display:flex;align-items:center;gap:11px;padding:0 8px}.mark{width:39px;height:39px;border-radius:12px;background:linear-gradient(135deg,#8998ff,#5cd0bb);display:grid;place-items:center;color:#091020;font-weight:900;font-size:19px}.brand strong{font-size:15px}.brand small{display:block;color:var(--muted);font-size:11px}.nav-label{color:#7183a2;text-transform:uppercase;letter-spacing:.13em;font-size:10px;font-weight:800;padding:0 10px;margin-bottom:7px}.nav{display:grid;gap:5px}.nav button{border:1px solid transparent;background:none;color:#aab8d2;padding:11px 12px;text-align:left;border-radius:11px;display:flex;gap:11px;align-items:center}.nav button:hover,.nav button.active{background:#253456;border-color:#40527b;color:white}.ico{width:19px;text-align:center}.side-bottom{margin-top:auto;color:#7485a1;font-size:11px;border-top:1px solid var(--line);padding:14px 9px}.main{padding:29px 38px 55px;max-width:1500px;width:100%;margin:auto;min-width:0}.topbar{display:flex;justify-content:space-between;align-items:center;gap:14px;margin-bottom:25px}.eyebrow{color:#879abe;text-transform:uppercase;letter-spacing:.13em;font-size:10px;font-weight:800}.topbar h1{font-size:27px;letter-spacing:-.04em;margin:4px 0 0}.actions{display:flex;gap:9px;align-items:center}.btn{border:1px solid #394b6c;background:#1b2a47;color:#eef2ff;padding:9px 13px;border-radius:10px;font-weight:650}.btn:hover{border-color:#8495ff;background:#26395c}.btn.primary{background:linear-gradient(135deg,#8e9cff,#6f82e5);border:0;color:#0b1224}.btn.danger{border-color:#754451;background:#38212d;color:#ffc7ce}.btn.small{font-size:12px;padding:6px 9px}.btn:disabled{opacity:.5;cursor:not-allowed}.pill{border:1px solid var(--line);background:#131e33;padding:7px 11px;border-radius:99px;color:#bdcae0;font-size:11px}.grid{display:grid;gap:15px}.stats{grid-template-columns:repeat(3,minmax(0,1fr));margin:18px 0}.stat,.panel,.server-card,.integration-card{background:linear-gradient(145deg,#141f35,#10192c);border:1px solid var(--line);border-radius:16px}.stat{padding:17px 19px}.stat label{color:var(--muted);font-size:12px}.stat strong{display:block;font-size:29px;margin-top:6px}.hero{padding:24px 25px;border-radius:18px;background:linear-gradient(110deg,#2a3962,#1b4051 68%,#182e43);border:1px solid #4a5d83;display:flex;justify-content:space-between;align-items:center;gap:17px}.hero h2{font-size:22px;margin:4px 0 6px}.hero p{margin:0;color:#c7d2e4;max-width:700px}.panel{padding:20px;margin-bottom:15px}.panel h2,.panel h3{margin:0 0 5px}.panel p{margin:0;color:var(--muted)}.section-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:22px 0 12px}.section-head h2{font-size:16px;margin:0}.section-head p{font-size:12px;margin:3px 0 0}.server-grid,.integration-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.server-card,.integration-card{padding:17px;min-width:0}.card-head{display:flex;align-items:flex-start;gap:11px}.icon{width:40px;height:40px;flex:none;border-radius:12px;background:#243451;display:grid;place-items:center;font-size:19px}.card-title{flex:1;min-width:0}.card-title strong{display:block;overflow-wrap:anywhere}.card-title small{font-size:11px;color:var(--muted)}.status{font-size:10px;font-weight:800;padding:4px 8px;border-radius:99px;background:#2a3448;color:#c3cce0;white-space:nowrap}.status.good{background:#183c3a;color:#78e0c9}.status.warn{background:#49391f;color:#f4d28d}.status.bad{background:#482630;color:#ff9eaa}.meta{display:flex;flex-wrap:wrap;gap:8px;color:#91a2c0;font-size:11px;margin:13px 0}.card-actions{display:flex;gap:7px;flex-wrap:wrap}.empty{border:1px dashed #3d4e70;border-radius:15px;padding:34px 22px;text-align:center;background:#10192b88}.empty h3{margin:0 0 5px}.empty p{color:var(--muted);max-width:520px;margin:0 auto 15px}.row{display:flex;align-items:center;gap:10px}.spacer{flex:1}.notice{padding:11px 13px;background:#1b2b44;border:1px solid #354a6d;border-radius:11px;color:#bdcce2;font-size:12px;margin:13px 0}.notice.warn{background:#3b3020;border-color:#705a36;color:#f1d8a8}.field{display:grid;gap:6px;margin:13px 0}.field label{font-size:12px;font-weight:700;color:#c8d3e7}.field small{font-size:11px;color:#92a3c0}.field input,.field select{width:100%;background:#0b1426;border:1px solid #364866;border-radius:9px;padding:10px;color:var(--text)}.modal-backdrop{display:none;position:fixed;inset:0;background:#030713cc;z-index:20;align-items:center;justify-content:center;padding:18px}.modal-backdrop.open{display:flex}.modal{background:#121d32;border:1px solid #475a7c;border-radius:17px;padding:22px;width:min(600px,100%);max-height:92vh;overflow:auto}.modal-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:9px}.modal-head h2{margin:0;font-size:19px}.close{border:0;background:none;color:#a8b6ce;font-size:24px}.modal-foot{display:flex;justify-content:space-between;gap:10px;align-items:center;margin-top:18px}.tool-list{display:grid;gap:8px;margin-top:12px}.tool{display:flex;align-items:center;gap:12px;background:#0d1729;border:1px solid #2d3f5e;border-radius:10px;padding:12px}.tool-info{flex:1;min-width:0}.tool-info strong{display:block;overflow-wrap:anywhere}.tool-info p{font-size:11px;color:var(--muted);margin:3px 0 0}.switch{position:relative;display:inline-flex;align-items:center;gap:9px;cursor:pointer}.switch input{position:absolute;opacity:0;width:1px;height:1px}.switch-ui{width:42px;height:24px;background:#3a4962;border-radius:99px;position:relative;transition:.15s}.switch-ui:after{content:"";position:absolute;width:18px;height:18px;left:3px;top:3px;border-radius:50%;background:white;transition:.15s}.switch input:checked+.switch-ui{background:#348c7c}.switch input:checked+.switch-ui:after{transform:translateX(18px)}.switch input:focus-visible+.switch-ui{outline:2px solid var(--accent);outline-offset:3px}.frame-wrap{height:62vh;min-height:380px;border:1px solid #344664;border-radius:12px;overflow:hidden;background:#080e19}.frame-wrap iframe{width:100%;height:100%;border:0;background:white}.hide{display:none!important}.muted{color:var(--muted)}.toast{display:none;position:fixed;right:22px;bottom:22px;z-index:30;background:#203451;border:1px solid #52698f;padding:12px 15px;border-radius:11px;max-width:460px}.toast.show{display:block}.toast.error{border-color:#a95767;color:#ffc1ca}.range-row{display:flex;align-items:center;gap:14px}.range-row input{flex:1}.range-value{min-width:70px;text-align:right;color:#dce5ff;font-variant-numeric:tabular-nums}
+@media(max-width:980px){.shell{grid-template-columns:205px 1fr}.main{padding:23px}.server-grid,.integration-grid{grid-template-columns:1fr}}@media(max-width:680px){.shell{display:block}.sidebar{padding:14px;gap:12px;border-right:0;border-bottom:1px solid var(--line)}.nav{display:flex;overflow-x:auto}.nav-label,.side-bottom{display:none}.nav button{white-space:nowrap;padding:8px 10px}.main{padding:19px 13px 40px}.topbar h1{font-size:22px}.stats{grid-template-columns:1fr}.hero{align-items:flex-start;flex-direction:column}.pill{display:none}}
 </style></head><body>
 <div class="shell"><aside class="sidebar"><div class="brand"><div class="mark">M</div><div><strong>MCP Manager</strong><small>Local AI tool control</small></div></div><div><div class="nav-label">Manager</div><nav class="nav">
 <button class="active" data-page="overview" onclick="navigate('overview')"><span class="ico">⌂</span>Overview</button>
 <button data-page="general" onclick="navigate('general')"><span class="ico">🔌</span>General Integrations</button>
 <button data-page="specialized" onclick="navigate('specialized')"><span class="ico">🧩</span>Specialized Integrations</button>
-<button data-page="activity" onclick="navigate('activity')"><span class="ico">≋</span>Activity</button>
-<button data-page="settings" onclick="navigate('settings')"><span class="ico">⚙</span>Settings</button>
-</nav></div><div class="side-bottom"><div id="sideLmStatus">Checking LM Studio…</div><div id="sideVersion">MCP Manager v0.2.0</div></div></aside>
-<main class="main"><header class="topbar"><div><div class="eyebrow" id="pageEyebrow">LOCAL AI CONTROL CENTER</div><h1 id="pageTitle">Overview</h1></div><div class="actions"><span class="pill" id="lmPill">LM Studio · Checking</span><button class="btn small" onclick="refresh()">↻ Refresh</button></div></header>
-<section id="page-overview"><div class="hero"><div><div class="eyebrow">YOUR MCP CONTROL CENTER</div><h2>Give your models access to tools.</h2><p>Manage MCP servers, connect them to LM Studio, and add specialized integrations when you need more than standard configuration.</p></div><button class="btn primary" onclick="navigate('general');openServerModal()">＋ Add MCP server</button></div><div class="grid stats"><div class="stat"><label>Configured MCP servers</label><strong id="statServers">0</strong></div><div class="stat"><label>In LM Studio</label><strong id="statRegistered">0</strong></div><div class="stat"><label>Specialized integrations</label><strong id="statSpecialized">0</strong></div></div><div class="panel"><div class="row"><div><h2>LM Studio connection</h2><p id="lmStatusText">Checking local configuration and API…</p></div><span class="spacer"></span><span class="status" id="lmStatusBadge">Checking</span></div><div class="meta" id="lmMeta"></div><div class="row"><button class="btn small" onclick="importFromLM()">Import existing LM Studio servers</button><button class="btn small" onclick="navigate('settings')">Connection settings</button></div></div><div class="section-head"><div><h2>Recently configured servers</h2><p>Your general MCP server connections.</p></div><button class="btn small" onclick="navigate('general')">View all</button></div><div id="recentServers" class="grid server-grid"></div></section>
-<section id="page-general" class="hide"><div class="panel"><div class="row"><div><h2>General Integrations</h2><p>Standard MCP servers. Add a local process or a remote HTTP endpoint, then apply it to LM Studio.</p></div><span class="spacer"></span><button class="btn primary" onclick="openServerModal()">＋ Add server</button></div><div class="notice">Local servers run under LM Studio after registration. “Test” starts a temporary copy only to verify the MCP handshake, then stops it. Remote tests check endpoint reachability.</div><div class="row"><button class="btn small" onclick="importFromLM()">Import from LM Studio</button><button class="btn small" onclick="document.getElementById('importFile').click()">Import JSON</button><button class="btn small" onclick="exportConfig()">Export Manager config</button><input id="importFile" type="file" accept="application/json,.json" class="hide" onchange="importConfigFile(event)"></div></div><div id="generalServers" class="grid server-grid"></div></section>
-<section id="page-specialized" class="hide"><div class="panel"><div class="row"><div><h2>Specialized Integrations</h2><p>Optional extensions that add custom configuration, actions, and mini-dashboards to compatible MCP servers.</p></div><span class="spacer"></span><button class="btn primary" onclick="document.getElementById('extensionFile').click()">＋ Install integration</button><input id="extensionFile" type="file" accept=".zip,application/zip" class="hide" onchange="installExtension(event)"></div><div class="notice warn">Only install specialized integrations from sources you trust. An integration may include Python backend code that runs on this computer when you use it.</div></div><div id="specializedCards" class="grid integration-grid"></div><div id="specializedDetail" class="hide"></div></section>
-<section id="page-activity" class="hide"><div class="panel"><div class="row"><div><h2>Activity log</h2><p>Recent events from MCP Manager.</p></div><span class="spacer"></span><button class="btn small" onclick="refreshLogs()">Refresh log</button></div><div class="log-list" id="logList"></div></div></section>
-<section id="page-settings" class="hide"><div class="panel"><h2>LM Studio connection</h2><p>Tell MCP Manager where LM Studio stores its MCP configuration and where its local API is available.</p><div class="field"><label>LM Studio mcp.json path</label><input id="settingConfigPath" placeholder="Detected automatically"></div><div class="field"><label>LM Studio API address</label><input id="settingApiUrl" placeholder="http://127.0.0.1:1234"></div><div class="row"><button class="btn primary" onclick="saveSettings()">Save settings</button><button class="btn" onclick="detectLMStudio()">Use default locations</button></div><div class="notice">When applying or removing servers, MCP Manager creates a timestamped backup of an existing mcp.json before changing it. Unrelated servers and configuration keys are preserved.</div></div><div class="panel"><h2>Application data</h2><p id="dataPath"></p><p class="footer-note">Manager configuration and installed specialized integrations are stored outside the code repository. Your MCP source files are not moved or modified.</p></div><div class="panel"><h2>Developer: specialized integrations</h2><p>Drop-in packages contain a manifest.json and may include dashboard.html and plugin.py. The manifest declares the settings UI; plugin.py provides optional backend actions.</p><div class="field"><label>Example package manifest</label><textarea id="manifestExample" readonly></textarea></div><div class="notice">Backend contract: define handle_action(action, payload, context). Supported lifecycle action: settings_saved. Custom dashboard pages can POST to /api/specialized/{integration_id}/action with an action, payload and optional server_id.</div></div></section>
+</nav></div><div class="side-bottom"><div id="sideLmStatus">Checking LM Studio…</div><div id="sideVersion">MCP Manager</div></div></aside>
+<main class="main"><header class="topbar"><div><div class="eyebrow" id="pageEyebrow">LOCAL AI TOOL CONTROL</div><h1 id="pageTitle">Overview</h1></div><div class="actions"><span class="pill" id="lmPill">LM Studio · Checking</span><button class="btn small" onclick="refresh()">↻ Refresh</button></div></header>
+<section id="page-overview"><div class="hero"><div><div class="eyebrow">YOUR MCP CONTROL CENTER</div><h2>Give your models access to tools.</h2><p>Add an MCP and manage the tools it makes available to your models.</p></div><button class="btn primary" onclick="goGeneralAdd()">＋ Add MCP</button></div>
+<div class="grid stats"><div class="stat"><label>MCP servers</label><strong id="statServers">0</strong></div><div class="stat"><label>Connected to LM Studio</label><strong id="statRegistered">0</strong></div><div class="stat"><label>Specialized integrations</label><strong id="statSpecialized">0</strong></div></div>
+<div class="panel" id="lmPanel"><div class="row"><div><h2>LM Studio</h2><p id="lmStatusText">Checking for LM Studio…</p></div><span class="spacer"></span><span class="status" id="lmStatusBadge">Checking</span></div><div class="meta" id="lmMeta"></div><div class="row" id="lmActions"></div><div id="lmConnectHint" class="notice hide">Select the folder that contains the LM Studio application.</div></div>
+<div class="section-head"><div><h2>Your MCP servers</h2><p>Open a server to manage its tools.</p></div><button class="btn small" onclick="navigate('general')">View all</button></div><div id="recentServers" class="grid server-grid"></div></section>
+<section id="page-general" class="hide"><div id="generalList"><div class="panel"><div class="row"><div><h2>General Integrations</h2><p>Add an MCP folder or connect a remote server.</p></div><span class="spacer"></span><button class="btn primary" onclick="chooseMcpFolder()">＋ Add MCP folder</button><button class="btn" onclick="openRemoteModal()">Add remote MCP</button></div><div class="row" style="margin-top:12px"><button class="btn small" onclick="importFromLM()">Import existing LM Studio MCPs</button></div></div><div id="generalServers" class="grid server-grid"></div></div><div id="serverDetail" class="hide"></div></section>
+<section id="page-specialized" class="hide"><div class="panel"><div class="row"><div><h2>Specialized Integrations</h2><p>Add-on dashboards for MCPs that need extra settings or custom controls.</p></div><span class="spacer"></span><button class="btn primary" onclick="openExtensionChooser()">＋ Install integration</button><input id="extensionFile" type="file" accept=".zip,application/zip" class="hide" onchange="installExtension(event)"></div><p class="muted" style="font-size:12px;margin-top:10px">Select a ZIP package for a specialized integration. To add an MCP server folder, use General Integrations instead.</p></div><div id="specializedCards" class="grid integration-grid"></div><div id="specializedDetail" class="hide"></div></section>
 </main></div>
-<div class="modal-backdrop" id="serverModal"><div class="modal"><div class="modal-head"><h2 id="modalTitle">Add MCP server</h2><button class="close" onclick="closeServerModal()">×</button></div><div class="notice warn">MCP servers may execute code and access files or network resources. Only add servers you trust. Credentials in environment variables or headers are stored locally in Manager configuration.</div><div class="field"><label>Server name</label><input id="fName" placeholder="Example: Filesystem MCP"></div><div class="field"><label>Connection type</label><select id="fTransport" onchange="toggleTransportFields()"><option value="stdio">Local process (stdio)</option><option value="http">Remote HTTP</option></select></div><div id="stdioFields"><div class="field"><label>Command</label><input id="fCommand" placeholder="npx, node, python, uvx…"></div><div class="field"><label>Arguments (JSON array)</label><textarea id="fArgs" placeholder='["-y", "@example/mcp-server"]'>[]</textarea><small>Enter a JSON array. Keep each argument as a separate item.</small></div><div class="field"><label>Environment variables (JSON object)</label><textarea id="fEnv" placeholder='{"API_KEY":"your-token"}'>{}</textarea></div><div class="field"><label>Working directory (optional)</label><input id="fCwd" placeholder="C:\\Projects\\my-mcp"></div></div><div id="httpFields" class="hide"><div class="field"><label>Server URL</label><input id="fUrl" type="url" placeholder="https://example.com/mcp"></div><div class="field"><label>HTTP headers (JSON object)</label><textarea id="fHeaders" placeholder='{"Authorization":"Bearer …"}'>{}</textarea></div></div><div class="field"><label><input id="fEnabled" type="checkbox" checked> Enable this server in MCP Manager</label><small>Disabled servers cannot be applied to LM Studio until re-enabled.</small></div><div class="field"><label>Specialized integration (optional)</label><select id="fSpecialized"><option value="">None — general MCP</option></select><small>Assign an optional extension to get its dedicated settings and mini-dashboard.</small></div><div class="modal-foot"><button class="btn danger" id="deleteServerBtn" onclick="deleteServer()" style="display:none">Remove from Manager</button><span class="spacer"></span><button class="btn" onclick="closeServerModal()">Cancel</button><button class="btn primary" onclick="saveServer()">Save server</button></div></div></div>
-<div class="modal-backdrop" id="toolsModal"><div class="modal"><div class="modal-head"><h2 id="toolsTitle">Discovered tools</h2><button class="close" onclick="document.getElementById('toolsModal').classList.remove('open')">×</button></div><div id="toolsBody"></div></div></div><div class="toast" id="toast"></div>
-<script>
-const $=id=>document.getElementById(id);let state={servers:[],integrations:[],lmstudio:{},settings:{}};let editingId=null;let activePage='overview';let activeIntegration=null;let activeIntegrationServer='';
-const titles={overview:['LOCAL AI CONTROL CENTER','Overview'],general:['MCP SERVER MANAGEMENT','General Integrations'],specialized:['EXTENSION MANAGEMENT','Specialized Integrations'],activity:['APPLICATION EVENTS','Activity'],settings:['APPLICATION CONFIGURATION','Settings']};
-function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-function toast(message,error=false){const t=$('toast');t.textContent=message;t.className='toast show'+(error?' error':'');setTimeout(()=>t.className='toast',5200)}
-async function api(path,opts={}){const response=await fetch(path,{headers:{'Content-Type':'application/json',...(opts.headers||{})},...opts});const data=await response.json().catch(()=>({error:'Unexpected server response.'}));if(!response.ok)throw new Error(data.error||'Request failed.');return data}
-function navigate(page){activePage=page;Object.keys(titles).forEach(p=>$('page-'+p).classList.toggle('hide',p!==page));document.querySelectorAll('.nav button').forEach(b=>b.classList.toggle('active',b.dataset.page===page));$('pageEyebrow').textContent=titles[page][0];$('pageTitle').textContent=titles[page][1];if(page==='activity')refreshLogs();if(page==='settings')fillSettings();if(page==='specialized')renderSpecializedCards()}
-function statusBadge(server){return server.registered?'<span class="status good">In LM Studio</span>':'<span class="status warn">Not registered</span>'}
-function serverCard(server){const kind=server.transport==='http'?'Remote HTTP':'Local stdio';const sub=server.transport==='http'?server.url:server.command;const associated=server.specialized_integration_id?state.integrations.find(i=>i.id===server.specialized_integration_id)?.name:'General';return `<article class="server-card"><div class="card-head"><div class="icon">${server.transport==='http'?'↗':'⌘'}</div><div class="card-title"><strong>${esc(server.name)}</strong><small>${esc(kind)} · ${esc(associated||'General')}</small></div>${server.enabled===false?'<span class="status warn">Disabled</span>':statusBadge(server)}</div><div class="meta"><span>${esc(sub||'')}</span><span>· ${server.registered?'Registered':'Not registered'}</span>${server.last_test_tool_count!==undefined?`<span>· Last test: ${server.last_test_tool_count} tool(s)</span>`:''}</div><div class="card-actions"><button class="btn small primary" onclick="applyServer('${esc(server.id)}')" ${server.enabled===false?'disabled':''}>${server.enabled===false?'Enable first':server.registered?'Apply changes':'Add to LM Studio'}</button><button class="btn small" onclick="testServer('${esc(server.id)}')" ${server.enabled===false?'disabled':''}>Test</button><button class="btn small" onclick="toggleServer('${esc(server.id)}',${server.enabled===false?'true':'false'})">${server.enabled===false?'Enable':'Disable'}</button><button class="btn small" onclick="editServer('${esc(server.id)}')">Configure</button>${server.registered?`<button class="btn small" onclick="removeFromLM('${esc(server.id)}')">Remove from LM Studio</button>`:''}</div></article>`}
-function render(){const servers=state.servers||[];const integrations=state.integrations||[];$('statServers').textContent=servers.length;$('statRegistered').textContent=servers.filter(s=>s.registered).length;$('statSpecialized').textContent=integrations.length;$('recentServers').innerHTML=servers.length?servers.slice(0,4).map(serverCard).join(''):'<div class="empty" style="grid-column:1/-1"><h3>No MCP servers configured</h3><p>Add a server to begin giving your models access to tools.</p><button class="btn primary" onclick="navigate(\'general\');openServerModal()">Add MCP server</button></div>';$('generalServers').innerHTML=servers.length?servers.map(serverCard).join(''):'<div class="empty" style="grid-column:1/-1"><h3>No general MCP servers yet</h3><p>Add a local or remote MCP, or import your existing LM Studio setup.</p><button class="btn primary" onclick="openServerModal()">Add MCP server</button></div>';const lm=state.lmstudio||{};const apiOnline=lm.api_state==='online'||lm.api_state==='online-auth-required';$('lmPill').textContent='LM Studio · '+(apiOnline?'API online':lm.config_exists?'Config found':'Not detected');$('sideLmStatus').textContent=apiOnline?'● LM Studio API online':lm.config_exists?'● LM Studio config found':'○ LM Studio not detected';$('lmStatusText').textContent=lm.api_message||'LM Studio status unavailable.';$('lmStatusBadge').className='status '+(apiOnline?'good':lm.config_exists?'warn':'bad');$('lmStatusBadge').textContent=apiOnline?'API online':lm.config_exists?'Config found':'Not detected';$('lmMeta').innerHTML=`<span>Config: ${esc(lm.config_path||'')}</span><span>· ${lm.server_count||0} configured server(s)</span>`+(lm.config_error?`<span>· ${esc(lm.config_error)}</span>`:'');$('dataPath').textContent='Application data: '+(state.app?.data_dir||'');$('sideVersion').textContent='MCP Manager v'+(state.app?.version||'');fillSpecializedSelect();renderSpecializedCards()}
-async function refresh(){try{state=await api('/api/state');render()}catch(e){toast(e.message,true)}}
-function fillSpecializedSelect(){const options=(state.integrations||[]).map(i=>`<option value="${esc(i.id)}">${esc(i.name)}</option>`).join('');$('fSpecialized').innerHTML='<option value="">None — general MCP</option>'+options}
-function openServerModal(){editingId=null;$('modalTitle').textContent='Add MCP server';$('deleteServerBtn').style.display='none';['fName','fCommand','fCwd','fUrl'].forEach(id=>$(id).value='');$('fArgs').value='[]';$('fEnv').value='{}';$('fHeaders').value='{}';$('fTransport').value='stdio';$('fSpecialized').value='';$('fEnabled').checked=true;toggleTransportFields();$('serverModal').classList.add('open')}
-function closeServerModal(){$('serverModal').classList.remove('open')}
-function toggleTransportFields(){const http=$('fTransport').value==='http';$('stdioFields').classList.toggle('hide',http);$('httpFields').classList.toggle('hide',!http)}
-async function editServer(id){let s;try{s=await api('/api/servers/'+encodeURIComponent(id)+'/details')}catch(e){toast(e.message,true);return}if(!s)return;editingId=id;$('modalTitle').textContent='Configure MCP server';$('deleteServerBtn').style.display='inline-block';$('fName').value=s.name;$('fTransport').value=s.transport||'stdio';$('fCommand').value=s.command||'';$('fArgs').value=JSON.stringify(s.args||[],null,2);$('fEnv').value=JSON.stringify(s.env||{},null,2);$('fCwd').value=s.cwd||'';$('fUrl').value=s.url||'';$('fHeaders').value=JSON.stringify(s.headers||{},null,2);$('fSpecialized').value=s.specialized_integration_id||'';$('fEnabled').checked=s.enabled!==false;toggleTransportFields();$('serverModal').classList.add('open')}
-async function saveServer(){try{const transport=$('fTransport').value;const payload={name:$('fName').value,transport,specialized_integration_id:$('fSpecialized').value};if(transport==='stdio'){payload.command=$('fCommand').value;payload.args=JSON.parse($('fArgs').value||'[]');payload.env=JSON.parse($('fEnv').value||'{}');payload.cwd=$('fCwd').value}else{payload.url=$('fUrl').value;payload.headers=JSON.parse($('fHeaders').value||'{}')}payload.enabled=$('fEnabled').checked;if(editingId)payload.id=editingId;const r=await api('/api/servers',{method:'POST',body:JSON.stringify(payload)});closeServerModal();await refresh();toast(r.server.registered?'Saved. Use Apply changes to update LM Studio.':'Server saved to Manager. Add it to LM Studio when ready.')}catch(e){toast(e.message,true)}}
-async function deleteServer(){if(!editingId||!confirm('Remove this server from MCP Manager? Its software and files will not be deleted.'))return;try{await api('/api/servers/'+encodeURIComponent(editingId),{method:'DELETE',body:JSON.stringify({remove_from_lmstudio:false})});closeServerModal();await refresh();toast('Server removed from Manager. Its LM Studio configuration was left unchanged.')}catch(e){toast(e.message,true)}}
-async function applyServer(id){if(!confirm('Apply this server configuration to LM Studio? An existing mcp.json will be backed up first.'))return;try{const r=await api('/api/servers/'+encodeURIComponent(id)+'/apply',{method:'POST',body:'{}'});await refresh();toast('Applied to LM Studio. Backup: '+(r.backup||'New config file created')+'. LM Studio may need its MCP list refreshed or the app restarted.')}catch(e){toast(e.message,true)}}
-async function toggleServer(id,enabled){if(!confirm((enabled?'Enable':'Disable')+' this server in MCP Manager? Disabling a registered server also removes its entry from LM Studio, with a backup.'))return;try{await api('/api/servers/'+encodeURIComponent(id)+'/enabled',{method:'POST',body:JSON.stringify({enabled})});await refresh();toast(enabled?'Server enabled. Apply it to LM Studio when ready.':'Server disabled.')}catch(e){toast(e.message,true)}}
-async function removeFromLM(id){if(!confirm('Remove this server entry from LM Studio? The Manager record and MCP software will remain.'))return;try{const r=await api('/api/servers/'+encodeURIComponent(id)+'/unregister',{method:'POST',body:'{}'});await refresh();toast(r.removed?'Removed from LM Studio. Backup: '+(r.backup||'none'):'No LM Studio entry removed.')}catch(e){toast(e.message,true)}}
-async function testServer(id){const s=state.servers.find(x=>x.id===id);if(s?.transport==='stdio'&&!confirm('Testing starts a temporary copy of this MCP process, performs initialize and tools/list, then stops it. Continue only if you trust this server.'))return;try{toast('Testing MCP connection…');const r=await api('/api/servers/'+encodeURIComponent(id)+'/test',{method:'POST',body:'{}'});const tools=r.tools||[];$('toolsTitle').textContent=s.name+' — test results';$('toolsBody').innerHTML=`<div class="notice">${esc(r.message)}</div>`+(tools.length?`<div class="tool-list">${tools.map(t=>`<div class="tool"><strong>${esc(t.name)}</strong><p>${esc(t.description||'No description provided.')}</p></div>`).join('')}</div>`:'');$('toolsModal').classList.add('open');await refresh()}catch(e){toast(e.message,true)}}
-async function importFromLM(){if(!confirm('Read the existing LM Studio mcp.json and import servers not already in MCP Manager? The file will not be changed.'))return;try{const r=await api('/api/import-lmstudio',{method:'POST',body:'{}'});await refresh();toast(`Imported ${r.imported} server(s).`)}catch(e){toast(e.message,true)}}
-async function importConfigFile(event){const file=event.target.files[0];if(!file)return;try{const obj=JSON.parse(await file.text());const r=await api('/api/import-json',{method:'POST',body:JSON.stringify(obj)});await refresh();toast(`Imported ${r.imported} server(s).`)}catch(e){toast(e.message,true)}event.target.value=''}
-async function exportConfig(){try{const r=await api('/api/export');downloadBlob(new Blob([JSON.stringify(r,null,2)],{type:'application/json'}),'mcp-manager-export.json')}catch(e){toast(e.message,true)}}
-function downloadBlob(blob,name){const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();URL.revokeObjectURL(a.href)}
-function renderSpecializedCards(){const items=state.integrations||[];$('specializedCards').innerHTML=items.length?items.map(i=>{const linked=state.servers.filter(s=>s.specialized_integration_id===i.id).length;return `<article class="integration-card"><div class="card-head"><div class="icon">🧩</div><div class="card-title"><strong>${esc(i.name)}</strong><small>v${esc(i.version)} · ${esc(i.source==='local'?'Repository integration':'Installed package')}</small></div><span class="badge">Specialized</span></div><p>${esc(i.description)}</p><div class="meta"><span>${linked} linked server(s)</span>${i.trusted_code?'<span>· Backend code included</span>':''}</div><div class="card-actions"><button class="btn primary small" onclick="openSpecialized('${esc(i.id)}')">Open integration</button>${i.source==='installed'?`<button class="btn small danger" onclick="removeIntegration('${esc(i.id)}')">Remove</button>`:''}</div></article>`}).join(''):'<div class="empty" style="grid-column:1/-1"><h3>No specialized integrations installed</h3><p>Specialized integrations are optional extensions. Install a trusted package when one is available, or add your own integration package during development.</p><button class="btn" onclick="showDeveloperGuide()">Integration developer guide</button></div>'}
-function showDeveloperGuide(){alert('A specialized integration package contains a root manifest.json. Optional files: dashboard.html for a mini-dashboard and plugin.py for backend actions. Backend contract: def handle_action(action, payload, context). See the Developer section under Settings for the manifest format.')}
-function fieldHtml(f,v){const id='ext_'+f.key;let control='';if(f.type==='range'){control=`<div class="range-row"><input id="${esc(id)}" type="range" min="${f.min}" max="${f.max}" step="${f.step}" value="${esc(v)}" oninput="$('value_${esc(id)}').textContent=this.value+'${esc(f.suffix||'')}'"><span class="range-value" id="value_${esc(id)}">${esc(v)}${esc(f.suffix||'')}</span></div>`}else if(f.type==='select'){control=`<select id="${esc(id)}">${(f.options||[]).map(o=>`<option value="${esc(o)}" ${String(o)===String(v)?'selected':''}>${esc(o)}</option>`).join('')}</select>`}else if(f.type==='checkbox'){control=`<input id="${esc(id)}" type="checkbox" ${v?'checked':''}>`}else if(f.type==='textarea'){control=`<textarea id="${esc(id)}">${esc(v)}</textarea>`}else{control=`<input id="${esc(id)}" type="${f.type==='password'?'password':f.type==='url'?'url':f.type==='number'?'number':'text'}" value="${esc(v)}" ${f.type==='number'?`min="${f.min}" max="${f.max}" step="${f.step}"`:''}>`}return `<div class="field"><label>${esc(f.label)}</label>${control}${f.help?`<small>${esc(f.help)}</small>`:''}</div>`}
-function openSpecialized(id,serverId='',refreshPage=true){const integ=state.integrations.find(i=>i.id===id);if(!integ)return;activeIntegration=id;activeIntegrationServer=serverId||'';if(refreshPage)navigate('specialized');const matches=state.servers.filter(s=>s.specialized_integration_id===id);const choices=state.servers.map(s=>`<option value="${esc(s.id)}" ${s.id===activeIntegrationServer?'selected':''}>${esc(s.name)}${s.specialized_integration_id===id?' · linked':''}</option>`).join('');let selected=state.servers.find(s=>s.id===activeIntegrationServer)||matches[0]||null;if(!activeIntegrationServer&&selected)activeIntegrationServer=selected.id;selected=state.servers.find(s=>s.id===activeIntegrationServer)||null;const settings=selected?.settings?.[id]||{};const forms=(integ.fields||[]).map(f=>fieldHtml(f,settings[f.key]??f.default??'')).join('');const dashboard=integ.dashboard?`<div class="section-head"><div><h2>Integration dashboard</h2><p>Provided by this specialized integration.</p></div><a class="btn small" target="_blank" rel="noopener" href="/specialized/${encodeURIComponent(id)}/dashboard">Open separately ↗</a></div><div class="frame-wrap"><iframe id="extensionFrame" src="/specialized/${encodeURIComponent(id)}/dashboard?server_id=${encodeURIComponent(selected?.id||'')}" title="${esc(integ.name)} dashboard"></iframe></div>`:'';$('specializedDetail').classList.remove('hide');$('specializedDetail').innerHTML=`<div class="panel"><div class="row"><div><div class="eyebrow">SPECIALIZED INTEGRATION</div><h2>${esc(integ.name)}</h2><p>${esc(integ.description)}</p></div><span class="spacer"></span><button class="btn small" onclick="closeSpecialized()">Close</button></div><div class="field"><label>MCP server associated with this integration</label><select id="integrationServer" onchange="selectIntegrationServer('${esc(id)}',this.value)"><option value="">Select a configured MCP server</option>${choices}</select><small>Select a server to attach this integration's settings and backend behavior. The server remains available through General Integrations too.</small></div>${selected?`<div class="row"><span class="status ${selected.registered?'good':'warn'}">${selected.registered?'In LM Studio':'Not registered in LM Studio'}</span><span class="spacer"></span><button class="btn small" onclick="editServer('${esc(selected.id)}')">Server configuration</button></div>`:'<div class="notice">No server selected. Add one in General Integrations, then return here.</div>'}<div class="section-head"><div><h2>Integration settings</h2><p>Controls declared by this integration package.</p></div></div>${forms||'<p class="muted">This integration uses its own dashboard or backend actions and has no generated settings fields.</p>'}${forms?`<div class="row" style="justify-content:flex-end"><button class="btn primary" onclick="saveSpecializedSettings('${esc(id)}','${esc(selected?.id||'')}')" ${selected?'':'disabled'}>Save settings</button></div>`:''}${dashboard}${integ.trusted_code?'<div class="notice warn">This integration contains executable backend code. Only use it if you trust its source.</div>':''}</div>`}
-function selectIntegrationServer(id,serverId){activeIntegrationServer=serverId;if(serverId){const server=state.servers.find(s=>s.id===serverId);if(server&&server.specialized_integration_id!==id){if(confirm('Attach this specialized integration to the selected MCP server? This changes only the Manager association.'))api('/api/servers/'+encodeURIComponent(serverId)+'/attach',{method:'POST',body:JSON.stringify({integration_id:id})}).then(refresh).then(()=>openSpecialized(id,serverId,false)).catch(e=>toast(e.message,true));else openSpecialized(id,serverId,false);return}}openSpecialized(id,serverId,false)}
-async function saveSpecializedSettings(id,serverId){if(!serverId){toast('Select an MCP server first.',true);return}const integ=state.integrations.find(i=>i.id===id);const settings={};for(const f of integ.fields||[]){const el=$('ext_'+f.key);if(el)settings[f.key]=f.type==='checkbox'?el.checked:f.type==='number'||f.type==='range'?Number(el.value):el.value}try{await api('/api/specialized/'+encodeURIComponent(id)+'/settings',{method:'POST',body:JSON.stringify({server_id:serverId,settings})});await refresh();openSpecialized(id,serverId,false);toast('Specialized settings saved.')}catch(e){toast(e.message,true)}}
-async function installExtension(event){const file=event.target.files[0];if(!file)return;if(!confirm('Install this specialized integration package? Packages may contain Python code that runs locally. Continue only if you trust its source.')){event.target.value='';return}try{const bytes=new Uint8Array(await file.arrayBuffer());let binary='';for(let i=0;i<bytes.length;i+=0x8000)binary+=String.fromCharCode(...bytes.subarray(i,i+0x8000));const r=await api('/api/specialized/install',{method:'POST',body:JSON.stringify({archive: btoa(binary)})});await refresh();toast('Installed '+r.name+'.')}catch(e){toast(e.message,true)}event.target.value=''}
-async function removeIntegration(id){if(!confirm('Remove this specialized integration package? Linked MCP server configurations will remain, but their specialized UI will no longer be available.'))return;try{await api('/api/specialized/'+encodeURIComponent(id),{method:'DELETE'});activeIntegration=null;activeIntegrationServer='';await refresh();$('specializedDetail').classList.add('hide');toast('Specialized integration removed.')}catch(e){toast(e.message,true)}}
-function closeSpecialized(){activeIntegration=null;activeIntegrationServer='';$('specializedDetail').classList.add('hide')}
-async function runExtensionAction(id,action,payload={},serverId=''){try{return await api('/api/specialized/'+encodeURIComponent(id)+'/action',{method:'POST',body:JSON.stringify({action,payload,server_id:serverId})})}catch(e){toast(e.message,true);throw e}}
-async function fillSettings(){const s=state.settings||{};$('settingConfigPath').value=s.lmstudio_config_path||'';$('settingApiUrl').value=s.lmstudio_api_url||'http://127.0.0.1:1234';$('manifestExample').value=JSON.stringify({id:'example-integration',name:'Example Integration',description:'A short description of what this extension manages.',version:'0.1.0',icon:'puzzle',fields:[{key:'read_limit',label:'Read limit',type:'range',min:50,max:1000,step:50,default:200,suffix:' lines',help:'A setting controlled by this integration.'}],dashboard:'dashboard.html',backend:'plugin.py'},null,2)}
-async function saveSettings(){try{await api('/api/settings',{method:'POST',body:JSON.stringify({lmstudio_config_path:$('settingConfigPath').value,lmstudio_api_url:$('settingApiUrl').value})});await refresh();fillSettings();toast('Settings saved.')}catch(e){toast(e.message,true)}}
-async function detectLMStudio(){try{await api('/api/settings/defaults',{method:'POST',body:'{}'});await refresh();fillSettings();toast('Default LM Studio locations restored.')}catch(e){toast(e.message,true)}}
-async function refreshLogs(){try{const r=await api('/api/logs');$('logList').innerHTML=r.logs.length?r.logs.map(l=>`<div class="log"><time>${esc(l.time)}</time><b>${esc(l.level)}</b><span>${esc(l.message)}</span></div>`).join(''):'<p class="muted">No events yet.</p>'}catch(e){toast(e.message,true)}}
-refresh();setInterval(refresh,10000);
-</script></body></html>'''
+<div class="modal-backdrop" id="folderPreviewModal"><div class="modal"><div class="modal-head"><h2 id="folderPreviewTitle">MCP found</h2><button class="close" onclick="closeFolderPreview()">×</button></div><div id="folderPreviewBody"></div><div class="modal-foot"><button class="btn" onclick="closeFolderPreview()">Cancel</button><button class="btn primary" id="addFolderButton" onclick="addSelectedFolder()">Add to LM Studio</button></div></div></div>
+<div class="modal-backdrop" id="remoteModal"><div class="modal"><div class="modal-head"><h2>Add remote MCP</h2><button class="close" onclick="$('remoteModal').classList.remove('open')">×</button></div><div class="field"><label>Name</label><input id="remoteName" placeholder="Example MCP"></div><div class="field"><label>Server address</label><input id="remoteUrl" type="url" placeholder="https://example.com/mcp"></div><details><summary>Sign-in token (optional)</summary><div class="field"><label>Access token</label><input id="remoteToken" type="password" placeholder="Paste token"></div></details><div class="modal-foot"><button class="btn" onclick="$('remoteModal').classList.remove('open')">Cancel</button><button class="btn primary" onclick="addRemoteMcp()">Connect</button></div></div></div>
 
+<div class="toast" id="toast"></div>
+<script>
+const $=id=>document.getElementById(id);let state={servers:[],integrations:[],lmstudio:{}};let activePage='overview',activeServer=null,activeIntegration=null,activeIntegrationServer='',pendingFolder=null;
+const titles={overview:['LOCAL AI TOOL CONTROL','Overview'],general:['YOUR MCP SERVERS','General Integrations'],specialized:['CUSTOM MCP DASHBOARDS','Specialized Integrations']};
+function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function toast(message,error=false){const t=$('toast');t.textContent=message;t.className='toast show'+(error?' error':'');setTimeout(()=>t.className='toast',5000)}
+async function api(path,opts={}){const response=await fetch(path,{headers:{'Content-Type':'application/json',...(opts.headers||{})},...opts});const data=await response.json().catch(()=>({error:'Unexpected server response.'}));if(!response.ok)throw new Error(data.error||'Request failed.');return data}
+function goGeneralAdd(){navigate('general');chooseMcpFolder()}
+function navigate(page){activePage=page;Object.keys(titles).forEach(p=>$('page-'+p).classList.toggle('hide',p!==page));document.querySelectorAll('.nav button').forEach(b=>b.classList.toggle('active',b.dataset.page===page));$('pageEyebrow').textContent=titles[page][0];$('pageTitle').textContent=titles[page][1];if(page==='specialized')renderSpecializedCards();if(page==='general'){if(activeServer)renderServerDetail();else renderGeneralServers()}}
+function serverStatus(s){return s.enabled===false?'<span class="status warn">Paused</span>':s.registered?'<span class="status good">Connected</span>':'<span class="status warn">Not connected</span>'}
+function serverCard(s){const count=s.tools?.length||s.last_test_tool_count||0;return `<article class="server-card"><div class="card-head"><div class="icon">${s.transport==='http'?'↗':'⌘'}</div><div class="card-title"><strong>${esc(s.name)}</strong><small>${s.transport==='http'?'Remote MCP':'Local MCP'}</small></div>${serverStatus(s)}</div><div class="meta"><span>${count?count+' tools found':'Tools not checked yet'}</span>${s.disabled_tools?.length?`<span>· ${s.disabled_tools.length} hidden</span>`:''}</div><div class="card-actions"><button class="btn primary small" onclick="openServer('${esc(s.id)}')">Manage</button></div></article>`}
+function renderGeneralServers(){const servers=state.servers||[];$('generalServers').innerHTML=servers.length?servers.map(serverCard).join(''):'<div class="empty" style="grid-column:1/-1"><h3>No MCPs added yet</h3><p>Choose the folder containing an MCP server, or add a remote server.</p><button class="btn primary" onclick="chooseMcpFolder()">Choose MCP folder</button></div>'}
+function render(){const servers=state.servers||[],integrations=state.integrations||[],lm=state.lmstudio||{};$('statServers').textContent=servers.length;$('statRegistered').textContent=servers.filter(s=>s.registered).length;$('statSpecialized').textContent=integrations.length;$('recentServers').innerHTML=servers.length?servers.slice(0,4).map(serverCard).join(''):'<div class="empty" style="grid-column:1/-1"><h3>No MCPs added yet</h3><p>Add a server to give your model access to tools.</p><button class="btn primary" onclick="goGeneralAdd()">Add an MCP</button></div>';
+const found=!!lm.app_installed;$('lmPill').textContent='LM Studio · '+(found?(lm.app_running?'Running':'Found'):'Not connected');$('sideLmStatus').textContent=found?(lm.app_running?'LM Studio running':'LM Studio found'):'LM Studio not connected';$('sideVersion').textContent='MCP Manager v'+(state.app?.version||'');$('lmStatusBadge').className='status '+(found?'good':'warn');$('lmStatusBadge').textContent=found?(lm.app_running?'Running':'Found'):'Not connected';$('lmStatusText').textContent=found?(lm.app_running?'LM Studio is running. Your MCP settings are ready.':'LM Studio is installed. Open it to use your tools.'):'Connect LM Studio so MCP Manager can add tools to it.';$('lmMeta').textContent=found?(lm.server_count||0)+' MCP server(s) in its configuration':'';
+$('lmActions').innerHTML=found?(!lm.app_running?'<button class="btn small" onclick="openLmStudio()">Open LM Studio</button>':'<span class="muted">LM Studio is ready.</span>'):'<button class="btn primary" onclick="connectLmStudio()">Connect LM Studio</button>';$('lmConnectHint').classList.toggle('hide',found);renderGeneralServers();renderSpecializedCards();if(activeServer&&activePage==='general')renderServerDetail()}
+async function refresh(){try{state=await api('/api/state');render()}catch(e){toast(e.message,true)}}
+async function connectLmStudio(){try{const r=await api('/api/lmstudio/connect',{method:'POST',body:'{}'});if(!r.cancelled){await refresh();toast('LM Studio connected.')}}catch(e){toast(e.message,true)}}
+async function openLmStudio(){try{await api('/api/lmstudio/open',{method:'POST',body:'{}'});toast('LM Studio opened.')}catch(e){toast(e.message,true)}}
+async function chooseMcpFolder(){try{const result=await api('/api/pick-mcp-folder',{method:'POST',body:'{}'});if(result.cancelled)return;pendingFolder=result;showFolderPreview()}catch(e){toast(e.message,true)}}
+function showFolderPreview(){const x=pendingFolder;if(!x)return;$('folderPreviewTitle').textContent=x.name||'MCP folder';$('folderPreviewBody').innerHTML=x.detected?`<div class="row" style="margin:10px 0"><span class="status good">${esc(x.kind||'MCP')}</span></div><p class="muted">${esc(x.name||'This MCP')} is ready to be added.</p>`:`<p class="muted">I couldn't identify the startup file automatically. Choose the file that starts this MCP.</p><button class="btn" onclick="pickMcpEntry()">Choose startup file</button>`;$('addFolderButton').disabled=!x.detected;$('folderPreviewModal').classList.add('open')}
+function closeFolderPreview(){$('folderPreviewModal').classList.remove('open');pendingFolder=null}
+async function pickMcpEntry(){try{const picked=await api('/api/pick-mcp-entry',{method:'POST',body:JSON.stringify({folder:pendingFolder.folder})});if(picked.cancelled)return;pendingFolder=picked;showFolderPreview()}catch(e){toast(e.message,true)}}
+async function addSelectedFolder(){if(!pendingFolder)return;const b=$('addFolderButton');b.disabled=true;b.textContent='Setting up…';try{const r=await api('/api/add-from-folder',{method:'POST',body:JSON.stringify({folder:pendingFolder.folder,entry_file:pendingFolder.entry_file||''})});closeFolderPreview();await refresh();if(r.server?.id)openServer(r.server.id);toast(r.registered?'Added to LM Studio.':'Added, but LM Studio needs attention.',!r.registered)}catch(e){toast(e.message,true)}finally{b.disabled=!pendingFolder?.detected;b.textContent='Add to LM Studio'}}
+function openRemoteModal(){$('remoteName').value='';$('remoteUrl').value='';$('remoteToken').value='';$('remoteModal').classList.add('open')}
+async function addRemoteMcp(){const name=$('remoteName').value.trim(),url=$('remoteUrl').value.trim(),token=$('remoteToken').value.trim();if(!name||!url){toast('Enter a name and server address.',true);return}try{const r=await api('/api/add-remote',{method:'POST',body:JSON.stringify({name,url,token})});$('remoteModal').classList.remove('open');await refresh();if(r.server?.id)openServer(r.server.id);toast(r.registered?'Connected to LM Studio.':'Added, but could not connect to LM Studio.',!r.registered)}catch(e){toast(e.message,true)}}
+function openServer(id){activeServer=id;activePage='general';navigate('general');renderServerDetail()}
+function backToServers(){activeServer=null;$('serverDetail').classList.add('hide');$('generalList').classList.remove('hide');$('pageTitle').textContent='General Integrations';$('pageEyebrow').textContent=titles.general[0]}
+function renderServerDetail(){
+ const s=state.servers.find(x=>x.id===activeServer);
+ if(!s){backToServers();return}
+ $('generalList').classList.add('hide');$('serverDetail').classList.remove('hide');
+ $('pageTitle').textContent=s.name;$('pageEyebrow').textContent='MCP SERVER';
+ const tools=s.tools||[],disabled=new Set(s.disabled_tools||[]);
+ let toolsHtml='';
+ if(s.transport==='http'){
+  toolsHtml=`<div class="notice">LM Studio manages tool selection for remote MCPs. Open the LM Studio chat tools panel to choose which tools are available.</div>`;
+ }else if(!tools.length){
+  toolsHtml=`<div class="empty"><h3>Find this MCP’s tools</h3><p>MCP Manager can check which tools this server provides.</p><button class="btn primary" onclick="discoverTools('${esc(s.id)}')">Discover tools</button></div>`;
+ }else{
+  toolsHtml=`<div class="tool-list">${tools.map(t=>`<div class="tool"><div class="tool-info"><strong>${esc(t.name)}</strong><p>${esc(t.description||'No description provided.')}</p></div><label class="switch" title="Show or hide this tool in LM Studio"><input type="checkbox" ${disabled.has(t.name)?'':'checked'} onchange="toggleTool('${esc(s.id)}','${esc(t.name)}',this.checked,this)" aria-label="Enable ${esc(t.name)}"><span class="switch-ui"></span></label></div>`).join('')}</div>`;
+ }
+ $('serverDetail').innerHTML=`<div class="panel"><div class="row"><button class="btn small" onclick="backToServers()">← All MCPs</button><span class="spacer"></span>${serverStatus(s)}</div><div class="section-head"><div><h2>${esc(s.name)}</h2><p>${s.transport==='http'?'Remote MCP':'Local MCP'}</p></div><label class="switch"><span>Available in LM Studio</span><input type="checkbox" ${s.enabled!==false?'checked':''} onchange="toggleServer('${esc(s.id)}',this.checked,this)"><span class="switch-ui"></span></label></div><div class="row"><span class="muted" style="font-size:12px">${s.registered?'Connected to LM Studio':'Not connected to LM Studio'}</span><span class="spacer"></span><button class="btn small" onclick="discoverTools('${esc(s.id)}')" ${s.transport==='http'?'disabled':''}>Refresh tools</button><button class="btn small danger" onclick="deleteServerById('${esc(s.id)}')">Remove MCP</button></div></div><div class="panel"><div class="section-head" style="margin-top:0"><div><h2>Available tools</h2><p>${s.transport==='http'?'Choose remote tools in LM Studio.':'Switch off any tool you do not want this MCP to provide.'}</p></div></div>${toolsHtml}</div><div class="panel"><h2>Tool approvals</h2><p>LM Studio manages tool approvals. When it asks, choose <b>Allow once</b> or <b>Always allow</b>. Saved choices are managed in LM Studio under <b>App Settings → Tools &amp; Integrations</b>.</p><div class="row" style="margin-top:12px"><button class="btn small" onclick="openLmStudio()">Open LM Studio</button></div></div>`;
+}
+async function discoverTools(id){try{toast('Checking available tools…');const r=await api('/api/servers/'+encodeURIComponent(id)+'/test',{method:'POST',body:'{}'});await refresh();if(activeServer===id)renderServerDetail();toast(r.message||'Tool list refreshed.')}catch(e){toast(e.message,true)}}
+async function toggleTool(id,name,enabled,control){if(control)control.disabled=true;try{await api('/api/servers/'+encodeURIComponent(id)+'/tool',{method:'POST',body:JSON.stringify({name,enabled})});await refresh();renderServerDetail();toast(enabled?'Tool enabled.':'Tool disabled.')}catch(e){toast(e.message,true);if(control)control.checked=!enabled; if(control)control.disabled=false}}
+async function toggleServer(id,enabled,control){if(control)control.disabled=true;try{await api('/api/servers/'+encodeURIComponent(id)+'/enabled',{method:'POST',body:JSON.stringify({enabled})});await refresh();renderServerDetail();toast(enabled?'MCP enabled.':'MCP paused.')}catch(e){toast(e.message,true);if(control)control.checked=!enabled;if(control)control.disabled=false}}
+async function deleteServerById(id){if(!confirm('Remove this MCP from MCP Manager and LM Studio? Its original files will stay on your computer.'))return;try{const s=state.servers.find(x=>x.id===id);if(s?.registered)await api('/api/servers/'+encodeURIComponent(id)+'/unregister',{method:'POST',body:'{}'});await api('/api/servers/'+encodeURIComponent(id),{method:'DELETE',body:'{}'});activeServer=null;await refresh();backToServers();toast('MCP removed.')}catch(e){toast(e.message,true)}}
+async function importFromLM(){try{const r=await api('/api/import-lmstudio',{method:'POST',body:'{}'});await refresh();toast(r.imported?`Imported ${r.imported} MCP(s).`:'No new MCPs found.')}catch(e){toast(e.message,true)}}
+function openExtensionChooser(){$('extensionFile').click()}
+function renderSpecializedCards(){const items=state.integrations||[];$('specializedCards').innerHTML=items.length?items.map(i=>{const linked=state.servers.filter(s=>s.specialized_integration_id===i.id).length;return `<article class="integration-card"><div class="card-head"><div class="icon">🧩</div><div class="card-title"><strong>${esc(i.name)}</strong><small>v${esc(i.version)} · ${i.source==='local'?'Included':'Installed'}</small></div></div><p class="muted" style="margin-top:9px">${esc(i.description)}</p><div class="meta">${linked} connected MCP(s)</div><div class="card-actions"><button class="btn primary small" onclick="openSpecialized('${esc(i.id)}')">Open</button>${i.source==='installed'?`<button class="btn small danger" onclick="removeIntegration('${esc(i.id)}')">Remove</button>`:''}</div></article>`}).join(''):'<div class="empty" style="grid-column:1/-1"><h3>No specialized integrations yet</h3><p>Select a ZIP package supplied for a specialized integration. If you are adding an MCP server itself, go to General Integrations and choose its folder.</p><button class="btn primary" onclick="openExtensionChooser()">Choose integration ZIP</button></div>'}
+function fieldHtml(f,v){const id='ext_'+f.key;let control='';if(f.type==='range'){control=`<div class="range-row"><input id="${esc(id)}" type="range" min="${f.min}" max="${f.max}" step="${f.step}" value="${esc(v)}" oninput="$('value_${esc(id)}').textContent=this.value+'${esc(f.suffix||'')}'"><span class="range-value" id="value_${esc(id)}">${esc(v)}${esc(f.suffix||'')}</span></div>`}else if(f.type==='select'){control=`<select id="${esc(id)}">${(f.options||[]).map(o=>`<option value="${esc(o)}" ${String(o)===String(v)?'selected':''}>${esc(o)}</option>`).join('')}</select>`}else if(f.type==='checkbox'){control=`<input id="${esc(id)}" type="checkbox" ${v?'checked':''}>`}else if(f.type==='textarea'){control=`<textarea id="${esc(id)}">${esc(v)}</textarea>`}else{control=`<input id="${esc(id)}" type="${f.type==='password'?'password':f.type==='url'?'url':f.type==='number'?'number':'text'}" value="${esc(v)}">`}return `<div class="field"><label>${esc(f.label)}</label>${control}${f.help?`<small>${esc(f.help)}</small>`:''}</div>`}
+function openSpecialized(id,serverId=''){const integ=state.integrations.find(i=>i.id===id);if(!integ)return;activeIntegration=id;activeIntegrationServer=serverId||'';const choices=state.servers.map(s=>`<option value="${esc(s.id)}" ${s.id===activeIntegrationServer?'selected':''}>${esc(s.name)}</option>`).join('');let selected=state.servers.find(s=>s.id===activeIntegrationServer)||state.servers.find(s=>s.specialized_integration_id===id)||null;if(!activeIntegrationServer&&selected)activeIntegrationServer=selected.id;const settings=selected?.settings?.[id]||{};const forms=(integ.fields||[]).map(f=>fieldHtml(f,settings[f.key]??f.default??'')).join('');const dashboard=integ.dashboard?`<div class="section-head"><div><h2>${esc(integ.name)} dashboard</h2></div></div><div class="frame-wrap"><iframe src="/specialized/${encodeURIComponent(id)}/dashboard?server_id=${encodeURIComponent(selected?.id||'')}" title="${esc(integ.name)} dashboard"></iframe></div>`:'';$('specializedDetail').classList.remove('hide');$('specializedDetail').innerHTML=`<div class="panel"><div class="row"><div><div class="eyebrow">SPECIALIZED INTEGRATION</div><h2>${esc(integ.name)}</h2><p>${esc(integ.description)}</p></div><span class="spacer"></span><button class="btn small" onclick="closeSpecialized()">Close</button></div><div class="field"><label>Choose the MCP this dashboard belongs to</label><select id="integrationServer" onchange="selectIntegrationServer('${esc(id)}',this.value)"><option value="">Choose an MCP</option>${choices}</select></div>${selected?`<span class="status ${selected.registered?'good':'warn'}">${selected.registered?'Connected':'Not connected'}</span>`:'<div class="notice">Add the MCP in General Integrations first, then come back here.</div>'}${forms?`<div class="section-head"><div><h2>Settings</h2></div></div>${forms}<div class="row" style="justify-content:flex-end"><button class="btn primary" onclick="saveSpecializedSettings('${esc(id)}','${esc(selected?.id||'')}')" ${selected?'':'disabled'}>Save settings</button></div>`:''}${dashboard}</div>`;}
+function selectIntegrationServer(id,serverId){activeIntegrationServer=serverId;if(serverId){const server=state.servers.find(s=>s.id===serverId);if(server&&server.specialized_integration_id!==id)api('/api/servers/'+encodeURIComponent(serverId)+'/attach',{method:'POST',body:JSON.stringify({integration_id:id})}).then(refresh).then(()=>openSpecialized(id,serverId)).catch(e=>toast(e.message,true));else openSpecialized(id,serverId)}else openSpecialized(id,'')}
+async function saveSpecializedSettings(id,serverId){if(!serverId){toast('Choose an MCP first.',true);return}const integ=state.integrations.find(i=>i.id===id),settings={};for(const f of integ.fields||[]){const el=$('ext_'+f.key);if(el)settings[f.key]=f.type==='checkbox'?el.checked:['number','range'].includes(f.type)?Number(el.value):el.value}try{await api('/api/specialized/'+encodeURIComponent(id)+'/settings',{method:'POST',body:JSON.stringify({server_id:serverId,settings})});await refresh();openSpecialized(id,serverId);toast('Settings saved.')}catch(e){toast(e.message,true)}}
+async function installExtension(event){const file=event.target.files[0];if(!file)return;try{const bytes=new Uint8Array(await file.arrayBuffer());let binary='';for(let i=0;i<bytes.length;i+=0x8000)binary+=String.fromCharCode(...bytes.subarray(i,i+0x8000));const r=await api('/api/specialized/install',{method:'POST',body:JSON.stringify({archive:btoa(binary)})});await refresh();toast('Added '+r.name+'.')}catch(e){toast(e.message,true)}event.target.value=''}
+async function removeIntegration(id){if(!confirm('Remove this specialized integration? Its MCP server will remain in General Integrations.'))return;try{await api('/api/specialized/'+encodeURIComponent(id),{method:'DELETE'});activeIntegration=null;await refresh();$('specializedDetail').classList.add('hide');toast('Integration removed.')}catch(e){toast(e.message,true)}}
+function closeSpecialized(){activeIntegration=null;activeIntegrationServer='';$('specializedDetail').classList.add('hide')}
+refresh();setInterval(refresh,15000);
+</script></body></html>'''
 
 class Handler(BaseHTTPRequestHandler):
     server_version = f"MCPManager/{APP_VERSION}"
@@ -828,8 +1295,22 @@ class Handler(BaseHTTPRequestHandler):
         return value
 
     def _origin_ok(self) -> bool:
+        """Accept same-local-app requests across localhost/127.0.0.1 aliases only."""
         origin = self.headers.get("Origin")
-        return not origin or origin in {f"http://{HOST}:{PORT}", f"http://localhost:{PORT}"}
+        if not origin:
+            return True
+        try:
+            parsed = urlparse(origin)
+            if parsed.scheme != "http" or parsed.username or parsed.password:
+                return False
+            if (parsed.hostname or "").casefold() not in {"localhost", "127.0.0.1", "::1"}:
+                return False
+            if parsed.port != PORT:
+                return False
+            host = urlparse("http://" + self.headers.get("Host", "")).hostname or ""
+            return host.casefold() in {"localhost", "127.0.0.1", "::1"}
+        except Exception:
+            return False
 
     def _error(self, exc: Exception) -> None:
         code = 404 if isinstance(exc, KeyError) else 400
@@ -858,7 +1339,8 @@ class Handler(BaseHTTPRequestHandler):
                     server = next((x for x in load_config()["servers"] if x.get("id") == sid), None)
                     if not server:
                         raise KeyError("MCP server not found.")
-                    self._json(200, server)
+                    safe = {k: v for k, v in server.items() if k not in {"env", "headers", "lmstudio_extra"}}
+                    self._json(200, safe)
                 elif dashboard_match:
                     integration = get_integration(unquote(dashboard_match.group(1)))
                     if not integration or not integration.get("dashboard"):
@@ -881,6 +1363,67 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         try:
             payload = self._body()
+            if path == "/api/lmstudio/connect":
+                selected = choose_lmstudio_folder()
+                if not selected:
+                    self._json(200, {"cancelled": True})
+                    return
+                self._json(200, {"connected": True, "executable": selected})
+                return
+            if path == "/api/lmstudio/open":
+                status = lmstudio_status()
+                executable = str(status.get("executable", ""))
+                if not executable or not Path(executable).is_file():
+                    raise RuntimeError("LM Studio could not be located on this computer.")
+                if not status.get("app_running"):
+                    if os.name == "nt":
+                        subprocess.Popen([executable], cwd=str(Path(executable).parent), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    elif sys.platform == "darwin":
+                        subprocess.Popen(["open", "-a", "LM Studio"])
+                    else:
+                        subprocess.Popen([executable], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self._json(200, {"opened": True})
+                return
+            if path == "/api/pick-mcp-folder":
+                selected = choose_mcp_folder()
+                if not selected:
+                    self._json(200, {"cancelled": True})
+                    return
+                try:
+                    self._json(200, inspect_mcp_folder(selected))
+                except ValueError as exc:
+                    self._json(200, {"folder": selected, "name": Path(selected).name, "detected": False, "inspect_error": str(exc)})
+                return
+            if path == "/api/pick-mcp-entry":
+                selected = choose_mcp_entry(str(payload.get("folder", "")))
+                if not selected:
+                    self._json(200, {"cancelled": True})
+                    return
+                self._json(200, inspect_mcp_entry(str(payload.get("folder", "")), selected))
+                return
+            if path == "/api/add-from-folder":
+                self._json(200, add_folder_mcp(str(payload.get("folder", "")), str(payload.get("entry_file", ""))))
+                return
+            if path == "/api/add-remote":
+                name = str(payload.get("name", "")).strip()
+                url = str(payload.get("url", "")).strip()
+                token = str(payload.get("token", "")).strip()
+                headers = {"Authorization": f"Bearer {token}"} if token else {}
+                record = validate_server({"name": name, "transport": "http", "url": url, "headers": headers})
+                cfg = load_config()
+                if any(str(x.get("name", "")).casefold() == name.casefold() for x in cfg["servers"]):
+                    record["id"] = f"{record['id']}-{uuid.uuid4().hex[:4]}"
+                    record["lmstudio_key"] = record["id"]
+                cfg["servers"].append(record)
+                save_config(cfg)
+                registered = False
+                try:
+                    apply_server_to_lmstudio(record["id"])
+                    registered = True
+                except Exception as exc:
+                    log("WARNING", f"Remote MCP '{name}' was saved but not linked to LM Studio: {exc}")
+                self._json(200, {"server": record, "registered": registered})
+                return
             if path == "/api/servers":
                 cfg = load_config()
                 existing_id = clean_id(str(payload.get("id"))) if payload.get("id") else ""
@@ -931,6 +1474,40 @@ class Handler(BaseHTTPRequestHandler):
                 save_config(cfg)
                 self._json(200, {"imported": imported})
                 return
+            tool_match = re.fullmatch(r"/api/servers/([^/]+)/tool", path)
+            if tool_match:
+                sid = unquote(tool_match.group(1))
+                tool_name = str(payload.get("name", ""))
+                enabled = bool(payload.get("enabled", True))
+                cfg = load_config()
+                server = next((item for item in cfg["servers"] if item.get("id") == sid), None)
+                if not server:
+                    raise KeyError("MCP server not found.")
+                if server.get("transport") != "stdio":
+                    raise ValueError("Individual tool switches are currently available for local MCP servers.")
+                known = {str(tool.get("name", "")) for tool in server.get("tools", []) if isinstance(tool, dict)}
+                if tool_name not in known:
+                    raise ValueError("Refresh the tool list before changing this tool.")
+                previous = list(server.get("disabled_tools", []))
+                disabled = set(previous)
+                if enabled:
+                    disabled.discard(tool_name)
+                else:
+                    disabled.add(tool_name)
+                server["disabled_tools"] = sorted(disabled)
+                save_config(cfg)
+                try:
+                    if server.get("lmstudio_registered"):
+                        apply_server_to_lmstudio(sid)
+                except Exception:
+                    rollback = load_config()
+                    item = next((x for x in rollback["servers"] if x.get("id") == sid), None)
+                    if item:
+                        item["disabled_tools"] = previous
+                        save_config(rollback)
+                    raise
+                self._json(200, {"name": tool_name, "enabled": enabled, "disabled_tools": server["disabled_tools"]})
+                return
             if path == "/api/settings":
                 cfg = load_config()
                 settings = cfg.setdefault("settings", {})
@@ -974,6 +1551,8 @@ class Handler(BaseHTTPRequestHandler):
                         server = next(s for s in cfg["servers"] if s.get("id") == sid)
                     server["enabled"] = enabled
                     save_config(cfg)
+                    if enabled:
+                        apply_server_to_lmstudio(sid)
                     self._json(200, {"enabled": enabled})
                 else:
                     iid = clean_id(str(payload.get("integration_id", "")))
@@ -1069,6 +1648,160 @@ class Handler(BaseHTTPRequestHandler):
             self._error(exc)
 
 
+
+def run_stdio_proxy(server_id: str) -> int:
+    """Run a local MCP and enforce Manager's per-tool availability switches."""
+    try:
+        config = load_config()
+        server = next((item for item in config["servers"] if item.get("id") == server_id), None)
+        if not server or server.get("transport") != "stdio":
+            raise RuntimeError("The configured local MCP could not be found.")
+        command = str(server.get("command", "")).strip()
+        if not command:
+            raise RuntimeError("The MCP has no startup command.")
+        args = [str(value) for value in server.get("args", [])]
+        env = os.environ.copy()
+        env.update({str(key): str(value) for key, value in (server.get("env") or {}).items()})
+        env["MCP_MANAGER_HOME"] = str(DATA_DIR)
+        cwd = str(server.get("cwd", "")).strip() or None
+        executable = shutil.which(command) or command
+        argv = [executable, *args]
+        popen_args = build_process_args(argv)
+        child = subprocess.Popen(
+            popen_args, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", bufsize=1,
+        )
+    except Exception as exc:
+        print(f"MCP Manager could not start this MCP: {exc}", file=sys.stderr, flush=True)
+        return 1
+
+    pending_methods: dict[str, str] = {}
+    pending_lock = threading.Lock()
+    output_lock = threading.Lock()
+    input_queue: queue.Queue[str | None] = queue.Queue()
+
+    def emit(message: dict[str, Any]) -> None:
+        with output_lock:
+            try:
+                sys.stdout.write(json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n")
+                sys.stdout.flush()
+            except Exception:
+                pass
+
+    def current_disabled_tools() -> set[str]:
+        try:
+            latest = load_config()
+            entry = next((item for item in latest["servers"] if item.get("id") == server_id), None)
+            return set(str(x) for x in (entry or {}).get("disabled_tools", []))
+        except Exception:
+            return set()
+
+    def child_stdout() -> None:
+        assert child.stdout
+        for raw in child.stdout:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                message = json.loads(line)
+                if not isinstance(message, dict):
+                    continue
+            except json.JSONDecodeError:
+                print("MCP Manager ignored non-protocol output from the MCP process.", file=sys.stderr, flush=True)
+                continue
+            if "id" in message:
+                request_key = json.dumps(message.get("id"), sort_keys=True)
+                with pending_lock:
+                    method = pending_methods.pop(request_key, "")
+                if method == "tools/list" and isinstance(message.get("result"), dict):
+                    disabled = current_disabled_tools()
+                    tool_items = message["result"].get("tools", [])
+                    if isinstance(tool_items, list) and disabled:
+                        message["result"]["tools"] = [
+                            tool for tool in tool_items
+                            if not isinstance(tool, dict) or str(tool.get("name", "")) not in disabled
+                        ]
+            emit(message)
+
+    def child_stderr() -> None:
+        assert child.stderr
+        for raw in child.stderr:
+            text = raw.rstrip()
+            if text:
+                print(text, file=sys.stderr, flush=True)
+
+    def parent_stdin() -> None:
+        try:
+            for raw in sys.stdin:
+                input_queue.put(raw)
+        finally:
+            input_queue.put(None)
+
+    threading.Thread(target=child_stdout, daemon=True, name="mcp-proxy-stdout").start()
+    threading.Thread(target=child_stderr, daemon=True, name="mcp-proxy-stderr").start()
+    threading.Thread(target=parent_stdin, daemon=True, name="mcp-proxy-stdin").start()
+    try:
+        while child.poll() is None:
+            try:
+                raw = input_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if raw is None:
+                try:
+                    if child.stdin:
+                        child.stdin.close()
+                    child.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+                except Exception:
+                    pass
+                break
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                message = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(message, dict):
+                continue
+            method = str(message.get("method", ""))
+            params = message.get("params", {})
+            if method == "tools/call" and isinstance(params, dict):
+                name = str(params.get("name", ""))
+                if name and name in current_disabled_tools():
+                    emit({
+                        "jsonrpc": "2.0", "id": message.get("id"),
+                        "error": {"code": -32602, "message": f"The '{name}' tool is disabled in MCP Manager."},
+                    })
+                    continue
+            if "id" in message and method:
+                with pending_lock:
+                    pending_methods[json.dumps(message.get("id"), sort_keys=True)] = method
+            if child.stdin is None:
+                break
+            try:
+                child.stdin.write(json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n")
+                child.stdin.flush()
+            except (BrokenPipeError, OSError):
+                break
+    finally:
+        try:
+            if child.stdin:
+                child.stdin.close()
+        except Exception:
+            pass
+        if child.poll() is None:
+            try:
+                child.terminate()
+                child.wait(timeout=2)
+            except Exception:
+                try:
+                    child.kill()
+                except Exception:
+                    pass
+    return child.returncode or 0
+
 def main() -> None:
     ensure_storage()
     httpd = ThreadingHTTPServer((HOST, PORT), Handler)
@@ -1090,4 +1823,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--mcp-proxy":
+        raise SystemExit(run_stdio_proxy(sys.argv[2]))
     main()
