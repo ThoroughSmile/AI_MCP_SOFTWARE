@@ -1369,8 +1369,10 @@ def read_unified_workspace_settings(server: dict[str, Any]) -> dict[str, Any] | 
     else:
         settings = {}
 
-    access_mode = str(settings.get("accessMode", "restricted")).strip().lower()
-    permission_mode = str(settings.get("permissionMode", "safe")).strip().lower()
+    access_value = settings.get("accessMode")
+    permission_value = settings.get("permissionMode")
+    access_mode = str("restricted" if access_value is None else access_value).strip().lower()
+    permission_mode = str("safe" if permission_value is None else permission_value).strip().lower()
     if access_mode not in {"restricted", "unrestricted"}:
         raise ValueError("Unified MCP has an invalid accessMode setting.")
     if permission_mode not in {"safe", "operator"}:
@@ -1386,8 +1388,9 @@ def read_unified_workspace_settings(server: dict[str, Any]) -> dict[str, Any] | 
         ("maxReadLines", 500, 100, 2000),
         ("maxReadChars", 32000, 4000, 120000),
     ):
+        raw_value = settings.get(key)
         try:
-            numeric = float(settings.get(key, default))
+            numeric = float(default if raw_value is None else raw_value)
         except (TypeError, ValueError):
             raise ValueError(f"Unified MCP has an invalid {key} setting.")
         if not numeric.is_integer() or not minimum <= numeric <= maximum:
@@ -1396,7 +1399,8 @@ def read_unified_workspace_settings(server: dict[str, Any]) -> dict[str, Any] | 
 
     allowed_root_display = None
     if access_mode == "restricted":
-        allowed_value = str(settings.get("allowedRoot") or fallback_root).strip()
+        raw_allowed_root = settings.get("allowedRoot")
+        allowed_value = str(fallback_root if raw_allowed_root is None else raw_allowed_root).strip()
         if not allowed_value:
             raise ValueError("Restricted access requires an allowed workspace folder.")
         allowed_root = Path(allowed_value).expanduser()
