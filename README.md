@@ -10,7 +10,7 @@ Run `app.py` with Python 3.10 or newer. MCP Manager uses the Python standard lib
 
 General Integrations supports existing local MCP folders, remote HTTP MCP endpoints, imported LM Studio configurations, and npm packages.
 
-For an npm package, select **Add npm package**, enter its package name, and provide optional command-line arguments one per line. MCP Manager uses `npx` and its local stdio proxy so Windows `.cmd` launchers are handled consistently. The first start may download the package. Only install packages from publishers you trust: package code runs with the same operating-system permissions as the account running the MCP.
+For an npm package, select **Add npm package**, enter its package name, and provide optional command-line arguments one per line. The **Install Filesystem MCP** shortcut pre-fills the official package and asks you to choose its allowed folder. MCP Manager uses `npx` and its local stdio proxy so Windows `.cmd` launchers are handled consistently. The first start may download the package. Only install packages from publishers you trust: package code runs with the same operating-system permissions as the account running the MCP.
 
 Package runtime requirements vary. Check the package documentation before connecting it. For example, the current official Model Context Protocol Filesystem MCP package requires Node.js 24 or later.
 
