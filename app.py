@@ -1362,6 +1362,21 @@ def add_npm_package_mcp(payload: dict[str, Any]) -> dict[str, Any]:
     name = str(payload.get("name") or default_name).strip()[:100]
     if not name:
         raise ValueError("Give this MCP server a name.")
+    if package_spec == "@modelcontextprotocol/server-filesystem":
+        node_command = shutil.which("node")
+        if not node_command:
+            raise ValueError("The official Filesystem MCP requires Node.js 24 or later, but Node.js was not found on PATH.")
+        try:
+            node_version = subprocess.run(
+                [node_command, "--version"], capture_output=True, text=True, timeout=8,
+            )
+        except Exception as exc:
+            raise ValueError(f"Could not check the Node.js version required by the official Filesystem MCP: {exc}") from exc
+        version_match = re.search(r"v?(\\d+)\\.", node_version.stdout.strip())
+        if node_version.returncode != 0 or not version_match or int(version_match.group(1)) < 24:
+            installed = node_version.stdout.strip() or "unknown"
+            raise ValueError(f"The official Filesystem MCP requires Node.js 24 or later. Detected {installed}. Update Node.js before adding this server.")
+
     npx = shutil.which("npx") or shutil.which("npx.cmd") or "npx"
     record = validate_server({
         "name": name, "transport": "stdio", "command": npx,
