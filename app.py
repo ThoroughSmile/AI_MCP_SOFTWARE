@@ -37,7 +37,8 @@ from urllib.parse import unquote, urlparse
 from urllib.request import Request, urlopen
 
 APP_NAME = "MCP Manager"
-APP_VERSION = "0.3.1"
+APP_VERSION = "0.3.2"
+MCP_PROTOCOL_VERSION = "2025-11-25"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("MCP_MANAGER_PORT", "8766"))
 APP_DIR = Path(__file__).resolve().parent
@@ -460,13 +461,15 @@ def import_from_lmstudio() -> int:
 
 
 class MCPProbe:
-    """Temporary stdio MCP handshake used only for the explicit Test action."""
+    """Temporary stdio MCP client used by the explicit Discover tools action."""
+
     def __init__(self, definition: dict[str, Any]):
         self.definition = definition
         self.proc: subprocess.Popen[str] | None = None
         self.messages: queue.Queue[dict[str, Any]] = queue.Queue()
-        self.stderr: deque[str] = deque(maxlen=30)
-        self.stdout_noise: deque[str] = deque(maxlen=20)
+        self.stderr: deque[str] = deque(maxlen=40)
+        self.stdout_noise: deque[str] = deque(maxlen=30)
+        self.stdout_thread: threading.Thread | None = None
         self.stderr_thread: threading.Thread | None = None
 
     def _stdout(self) -> None:
@@ -479,6 +482,8 @@ class MCPProbe:
                 data = json.loads(raw)
                 if isinstance(data, dict):
                     self.messages.put(data)
+                else:
+                    self.stdout_noise.append(raw[:300])
             except json.JSONDecodeError:
                 self.stdout_noise.append(raw[:300])
                 log("WARNING", f"MCP test wrote non-protocol text to stdout: {raw[:200]}")
@@ -488,15 +493,17 @@ class MCPProbe:
         for line in iter(self.proc.stderr.readline, ""):
             clean = line.rstrip()
             if clean:
-                self.stderr.append(clean)
+                self.stderr.append(clean[:1000])
 
     def _diagnostic_tail(self) -> str:
         """Return bounded child output useful for explaining a failed probe."""
-        if self.stderr_thread:
-            self.stderr_thread.join(timeout=0.25)
+        if self.proc and self.proc.poll() is not None:
+            for thread in (self.stdout_thread, self.stderr_thread):
+                if thread:
+                    thread.join(timeout=0.5)
         sections = []
-        stderr_lines = list(self.stderr)[-12:]
-        stdout_lines = list(self.stdout_noise)[-8:]
+        stderr_lines = list(self.stderr)[-15:]
+        stdout_lines = list(self.stdout_noise)[-10:]
         if stderr_lines:
             sections.append("stderr:\n" + "\n".join(stderr_lines))
         if stdout_lines:
@@ -505,41 +512,85 @@ class MCPProbe:
 
     def _process_exit_error(self, method: str) -> str:
         exit_code = self.proc.poll() if self.proc else "unknown"
-        message = f"The MCP process exited with code {exit_code} while waiting for {method}.\n{self._diagnostic_tail()}"
+        command = " ".join([str(self.definition.get("command", "")), *[str(x) for x in self.definition.get("args", [])]])
+        message = (
+            f"The MCP command exited with code {exit_code} while waiting for {method}.\n"
+            f"Command: {command}\n{self._diagnostic_tail()}"
+        )
         log("ERROR", message)
         return message[:5000]
 
     def _send(self, message: dict[str, Any]) -> None:
-        assert self.proc and self.proc.stdin and self.proc.poll() is None
-        self.proc.stdin.write(json.dumps(message, separators=(",", ":")) + "\n")
-        self.proc.stdin.flush()
+        if self.proc is None or self.proc.poll() is not None:
+            method = str(message.get("method", "the next MCP request"))
+            raise RuntimeError(self._process_exit_error(method))
+        if self.proc.stdin is None:
+            raise RuntimeError("The MCP process has no writable standard input.")
+        try:
+            self.proc.stdin.write(json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n")
+            self.proc.stdin.flush()
+        except (BrokenPipeError, OSError) as exc:
+            method = str(message.get("method", "the next MCP request"))
+            detail = self._diagnostic_tail()
+            raise RuntimeError(f"The MCP process closed its input while sending {method}.\n{detail}") from exc
 
-    def _request(self, request_id: int, method: str, params: dict[str, Any] | None = None, timeout: float = 10) -> dict[str, Any]:
+    def _request(
+        self,
+        request_id: int,
+        method: str,
+        params: dict[str, Any] | None = None,
+        timeout: float = 12,
+    ) -> dict[str, Any]:
         message: dict[str, Any] = {"jsonrpc": "2.0", "id": request_id, "method": method}
         if params is not None:
             message["params"] = params
         self._send(message)
         deadline = time.monotonic() + timeout
+
         while time.monotonic() < deadline:
-            if self.proc is None or self.proc.poll() is not None:
-                raise RuntimeError(self._process_exit_error(method))
+            remaining = deadline - time.monotonic()
             try:
-                reply = self.messages.get(timeout=min(0.2, max(0.02, deadline - time.monotonic())))
+                reply = self.messages.get(timeout=min(0.2, max(0.02, remaining)))
             except queue.Empty:
-                continue
+                if self.proc is not None and self.proc.poll() is not None:
+                    # Let the reader drain a final response already written before exit.
+                    if self.stdout_thread:
+                        self.stdout_thread.join(timeout=0.5)
+                    try:
+                        reply = self.messages.get_nowait()
+                    except queue.Empty:
+                        raise RuntimeError(self._process_exit_error(method))
+                else:
+                    continue
+
             if reply.get("id") != request_id:
                 continue
+            if reply.get("jsonrpc") != "2.0":
+                raise RuntimeError(f"The MCP returned an invalid JSON-RPC response to {method}.")
             if "error" in reply:
-                raise RuntimeError(str(reply["error"].get("message", reply["error"])))
-            result = reply.get("result", {})
-            return result if isinstance(result, dict) else {}
-        raise TimeoutError(f"Timed out waiting for {method}.\n{self._diagnostic_tail()}")
+                error = reply.get("error")
+                if isinstance(error, dict):
+                    detail = str(error.get("message", error))
+                    code = error.get("code")
+                    if code is not None:
+                        detail = f"JSON-RPC error {code}: {detail}"
+                else:
+                    detail = str(error)
+                diagnostics = self._diagnostic_tail()
+                raise RuntimeError(f"MCP request {method} failed: {detail}\n{diagnostics}")
+            result = reply.get("result")
+            if not isinstance(result, dict):
+                raise RuntimeError(f"The MCP returned an invalid result for {method}: expected a JSON object.")
+            return result
+
+        raise TimeoutError(f"Timed out waiting for {method} after {timeout:g} seconds.\n{self._diagnostic_tail()}")
 
     def run(self) -> list[dict[str, Any]]:
         definition = self.definition
         command = str(definition.get("command", "")).strip()
         if not command:
             raise ValueError("No command is configured.")
+
         args = [str(x) for x in definition.get("args", [])]
         env = os.environ.copy()
         env.update({str(k): str(v) for k, v in (definition.get("env") or {}).items()})
@@ -547,34 +598,84 @@ class MCPProbe:
         executable = shutil.which(command) or command
         argv = [executable, *args]
         popen_args = build_process_args(argv)
-        self.proc = subprocess.Popen(popen_args, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", bufsize=1)
-        threading.Thread(target=self._stdout, daemon=True, name="mcp-probe-stdout").start()
+
+        try:
+            self.proc = subprocess.Popen(
+                popen_args,
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+        except Exception as exc:
+            raise RuntimeError(f"Could not launch MCP command '{command}': {exc}") from exc
+
+        self.stdout_thread = threading.Thread(target=self._stdout, daemon=True, name="mcp-probe-stdout")
         self.stderr_thread = threading.Thread(target=self._stderr, daemon=True, name="mcp-probe-stderr")
+        self.stdout_thread.start()
         self.stderr_thread.start()
+
         try:
             self._request(1, "initialize", {
-                "protocolVersion": "2024-11-05", "capabilities": {},
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
                 "clientInfo": {"name": "mcp-manager-test", "version": APP_VERSION},
-            }, timeout=12)
+            })
             self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-            result = self._request(2, "tools/list", {}, timeout=12)
-            tools = result.get("tools", [])
-            return tools if isinstance(tools, list) else []
+
+            discovered: list[dict[str, Any]] = []
+            cursor: str | None = None
+            seen_cursors: set[str] = set()
+            request_id = 2
+            for _ in range(100):
+                params = {"cursor": cursor} if cursor else {}
+                result = self._request(request_id, "tools/list", params)
+                page = result.get("tools", [])
+                if not isinstance(page, list):
+                    raise RuntimeError("The MCP returned an invalid tools/list response: 'tools' must be an array.")
+                discovered.extend(tool for tool in page if isinstance(tool, dict))
+                next_cursor = result.get("nextCursor")
+                if not next_cursor:
+                    return discovered
+                cursor = str(next_cursor)
+                if cursor in seen_cursors:
+                    raise RuntimeError("The MCP repeated a tools/list cursor; discovery was stopped to prevent an infinite loop.")
+                seen_cursors.add(cursor)
+                request_id += 1
+
+            raise RuntimeError("The MCP returned too many tools/list pages; discovery was stopped after 100 pages.")
         finally:
             self.stop()
 
     def stop(self) -> None:
-        if self.proc and self.proc.poll() is None:
-            try:
-                self.proc.terminate()
-                self.proc.wait(timeout=2)
-            except Exception:
+        process = self.proc
+        if process is None:
+            return
+        try:
+            if process.poll() is None:
                 try:
-                    self.proc.kill()
-                except Exception:
+                    if process.stdin:
+                        process.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/exit"}) + "\n")
+                        process.stdin.flush()
+                        process.stdin.close()
+                except (BrokenPipeError, OSError):
                     pass
-        self.proc = None
+                try:
+                    process.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=1.5)
+        finally:
+            self.proc = None
 
 
 def test_server(server_id: str) -> dict[str, Any]:
@@ -1814,7 +1915,8 @@ def main() -> None:
     print(f"LM Studio config: {lmstudio_config_path()}")
     print("Press Ctrl+C to stop MCP Manager.")
     try:
-        threading.Timer(0.8, lambda: webbrowser.open(f"http://{HOST}:{PORT}")).start()
+        if os.environ.get("MCP_MANAGER_NO_BROWSER") != "1":
+            threading.Timer(0.8, lambda: webbrowser.open(f"http://{HOST}:{PORT}")).start()
         httpd.serve_forever(poll_interval=0.4)
     except KeyboardInterrupt:
         print("\nShutting down MCP Manager...")
