@@ -105,6 +105,16 @@ def log(level: str, message: str) -> None:
         LOGS.appendleft({"time": time.strftime("%H:%M:%S"), "level": level.upper(), "message": str(message)[:1000]})
 
 
+def mcp_proxy_python() -> str:
+    """Return a Python executable with real stdin/stdout streams for LM Studio's MCP proxy."""
+    executable = Path(sys.executable)
+    if os.name == "nt" and executable.name.casefold() == "pythonw.exe":
+        console_executable = executable.with_name("python.exe")
+        if console_executable.is_file():
+            return str(console_executable)
+    return sys.executable
+
+
 def build_process_args(argv: list[str]) -> list[str] | str:
     """Build a launch command, handling Windows batch wrappers without losing quotes.
 
@@ -400,7 +410,7 @@ def server_to_lmstudio(server: dict[str, Any]) -> dict[str, Any]:
     elif server.get("disabled_tools") or server.get("manager_proxy"):
         # Use the local proxy for tool filtering and Windows .cmd launch compatibility.
         entry = {
-            "command": sys.executable,
+            "command": mcp_proxy_python(),
             "args": [str(Path(__file__).resolve()), "--mcp-proxy", str(server["id"])],
             "env": {"MCP_MANAGER_HOME": str(DATA_DIR)},
             "cwd": str(APP_DIR),
@@ -2549,6 +2559,14 @@ class Handler(BaseHTTPRequestHandler):
 
 def run_stdio_proxy(server_id: str) -> int:
     """Run a local MCP and enforce Manager's per-tool availability switches."""
+    if sys.stdin is None or sys.stdout is None:
+        print(
+            "MCP Manager proxy requires piped stdin/stdout. It must be launched with python.exe, not pythonw.exe.",
+            file=sys.stderr if sys.stderr is not None else None,
+            flush=True,
+        )
+        return 1
+    command = ""
     try:
         config = load_config()
         server = next((item for item in config["servers"] if item.get("id") == server_id), None)
@@ -2569,8 +2587,15 @@ def run_stdio_proxy(server_id: str) -> int:
             popen_args, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", bufsize=1,
         )
+        print(
+            f"MCP Manager proxy started '{server.get('name', server_id)}' using {Path(command).name or command}.",
+            file=sys.stderr, flush=True,
+        )
     except Exception as exc:
-        print(f"MCP Manager could not start this MCP: {exc}", file=sys.stderr, flush=True)
+        print(
+            f"MCP Manager proxy could not start '{server_id}' using {Path(command).name or command}: {exc}",
+            file=sys.stderr, flush=True,
+        )
         return 1
 
     pending_methods: dict[str, str] = {}
@@ -2698,6 +2723,12 @@ def run_stdio_proxy(server_id: str) -> int:
                     child.kill()
                 except Exception:
                     pass
+    if child.returncode not in (None, 0):
+        print(
+            f"MCP Manager proxy: '{server.get('name', server_id)}' exited with code {child.returncode}. "
+            "The preceding stderr lines are from the underlying MCP process.",
+            file=sys.stderr, flush=True,
+        )
     return child.returncode or 0
 
 def main() -> None:
