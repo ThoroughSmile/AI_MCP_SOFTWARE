@@ -509,7 +509,7 @@ class MCPProbe:
         log("ERROR", message)
         return message[:5000]
 
-    def _send(self, message: dict[str, Any]) -> None
+    def _send(self, message: dict[str, Any]) -> None:
         assert self.proc and self.proc.stdin and self.proc.poll() is None
         self.proc.stdin.write(json.dumps(message, separators=(",", ":")) + "\n")
         self.proc.stdin.flush()
