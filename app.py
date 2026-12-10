@@ -37,7 +37,7 @@ from urllib.parse import unquote, urlparse
 from urllib.request import Request, urlopen
 
 APP_NAME = "MCP Manager"
-APP_VERSION = "0.3.3"
+APP_VERSION = "0.3.4"
 MCP_PROTOCOL_VERSION = "2025-11-25"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("MCP_MANAGER_PORT", "8766"))
@@ -1301,6 +1301,165 @@ def add_folder_mcp(folder_value: str, entry_value: str = "") -> dict[str, Any]:
         "registration_message": registration_message, "setup_hint": info.get("setup_hint", ""),
     }
 
+
+UNIFIED_MCP_PACKAGE_NAME = "unified-local-ai-mcp"
+
+
+def unified_workspace_location(server: dict[str, Any]) -> tuple[Path, Path, dict[str, str]] | None:
+    """Return the project and settings paths only for the known Unified MCP package."""
+    if server.get("transport") != "stdio":
+        return None
+    cwd_value = str(server.get("cwd", "")).strip()
+    if not cwd_value:
+        return None
+    project_dir = Path(cwd_value).expanduser()
+    if not project_dir.is_absolute():
+        project_dir = Path.cwd() / project_dir
+    project_dir = Path(os.path.abspath(project_dir))
+    if not project_dir.is_dir():
+        return None
+    try:
+        package = json.loads((project_dir / "package.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(package, dict) or package.get("name") != UNIFIED_MCP_PACKAGE_NAME:
+        return None
+    if not (project_dir / "server.mjs").is_file():
+        return None
+
+    raw_env = server.get("env", {})
+    env = {str(key): str(value) for key, value in raw_env.items()} if isinstance(raw_env, dict) else {}
+
+    def resolve_from_project(value: str) -> Path:
+        candidate = Path(value).expanduser()
+        if not candidate.is_absolute():
+            candidate = project_dir / candidate
+        return Path(os.path.abspath(candidate))
+
+    settings_override = env.get("WORKSPACE_SETTINGS_PATH", "").strip()
+    data_override = env.get("UNIFIED_MCP_DATA_DIR", "").strip()
+    if settings_override:
+        settings_path = resolve_from_project(settings_override)
+    elif data_override:
+        settings_path = resolve_from_project(data_override) / "workspace-settings.json"
+    else:
+        settings_path = project_dir / "data" / "workspace-settings.json"
+    return project_dir, settings_path, env
+
+
+def read_unified_workspace_settings(server: dict[str, Any]) -> dict[str, Any] | None:
+    """Read and validate the Unified MCP settings without changing the file."""
+    location = unified_workspace_location(server)
+    if not location:
+        return None
+    project_dir, settings_path, env = location
+
+    fallback_value = env.get("WORKSPACE_ROOT", "").strip() or str(project_dir)
+    fallback_root = Path(fallback_value).expanduser()
+    if not fallback_root.is_absolute():
+        fallback_root = project_dir / fallback_root
+    fallback_root = Path(os.path.abspath(fallback_root))
+
+    exists = settings_path.is_file()
+    if exists:
+        raw = json.loads(settings_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("Unified MCP workspace settings must contain a JSON object.")
+        settings = dict(raw)
+    else:
+        settings = {}
+
+    access_mode = str(settings.get("accessMode", "restricted")).strip().lower()
+    permission_mode = str(settings.get("permissionMode", "safe")).strip().lower()
+    if access_mode not in {"restricted", "unrestricted"}:
+        raise ValueError("Unified MCP has an invalid accessMode setting.")
+    if permission_mode not in {"safe", "operator"}:
+        raise ValueError("Unified MCP has an invalid permissionMode setting.")
+
+    settings.setdefault("schemaVersion", 2)
+    settings.setdefault("accessMode", access_mode)
+    settings.setdefault("permissionMode", permission_mode)
+    settings.setdefault("maxReadLines", 500)
+    settings.setdefault("maxReadChars", 32000)
+
+    for key, default, minimum, maximum in (
+        ("maxReadLines", 500, 100, 2000),
+        ("maxReadChars", 32000, 4000, 120000),
+    ):
+        try:
+            numeric = float(settings.get(key, default))
+        except (TypeError, ValueError):
+            raise ValueError(f"Unified MCP has an invalid {key} setting.")
+        if not numeric.is_integer() or not minimum <= numeric <= maximum:
+            raise ValueError(f"Unified MCP {key} must be between {minimum:,} and {maximum:,}.")
+        settings[key] = int(numeric)
+
+    allowed_root_display = None
+    if access_mode == "restricted":
+        allowed_value = str(settings.get("allowedRoot") or fallback_root).strip()
+        if not allowed_value:
+            raise ValueError("Restricted access requires an allowed workspace folder.")
+        allowed_root = Path(allowed_value).expanduser()
+        if not allowed_root.is_absolute():
+            allowed_root = project_dir / allowed_root
+        allowed_root = Path(os.path.abspath(allowed_root))
+        if not allowed_root.is_dir():
+            raise ValueError("The configured restricted workspace folder does not exist or is not a directory.")
+        settings["allowedRoot"] = allowed_value
+        allowed_root_display = str(allowed_root.resolve())
+    else:
+        settings["allowedRoot"] = None
+
+    return {
+        "settings_path": settings_path,
+        "settings": settings,
+        "exists": exists,
+        "permission_mode": permission_mode,
+        "access_mode": access_mode,
+        "allowed_root": allowed_root_display,
+    }
+
+
+def unified_workspace_controls(server: dict[str, Any]) -> dict[str, Any] | None:
+    """Build safe, display-only dashboard state for a Unified MCP server."""
+    if not unified_workspace_location(server):
+        return None
+    try:
+        current = read_unified_workspace_settings(server)
+        if not current:
+            return None
+        return {
+            "valid": True,
+            "permission_mode": current["permission_mode"],
+            "access_mode": current["access_mode"],
+            "allowed_root": current["allowed_root"],
+        }
+    except Exception as exc:
+        return {"valid": False, "error": str(exc)[:500]}
+
+
+def set_unified_workspace_permission(server: dict[str, Any], permission_mode: str) -> dict[str, Any]:
+    """Change only permissionMode; preserve workspace scope and all other settings."""
+    if permission_mode not in {"safe", "operator"}:
+        raise ValueError("Permission mode must be Safe Mode or Operator Mode.")
+    current = read_unified_workspace_settings(server)
+    if not current:
+        raise ValueError("This is not a supported local Unified MCP server.")
+    settings = dict(current["settings"])
+    settings["permissionMode"] = permission_mode
+    backup = atomic_json_write(
+        current["settings_path"],
+        settings,
+        make_backup=bool(current["exists"]),
+    )
+    return {
+        "permission_mode": permission_mode,
+        "backup_created": bool(backup),
+        "access_mode": current["access_mode"],
+        "allowed_root": current["allowed_root"],
+    }
+
+
 def public_state() -> dict[str, Any]:
     config = load_config()
     servers = []
@@ -1312,6 +1471,9 @@ def public_state() -> dict[str, Any]:
         entry["tool_controls"] = server.get("transport") == "stdio"
         entry["tools"] = server.get("tools", [])
         entry["disabled_tools"] = server.get("disabled_tools", [])
+        workspace_controls = unified_workspace_controls(server)
+        if workspace_controls:
+            entry["workspace_controls"] = workspace_controls
         servers.append(entry)
     return {
         "servers": servers,
@@ -1370,11 +1532,26 @@ function openRemoteModal(){$('remoteName').value='';$('remoteUrl').value='';$('r
 async function addRemoteMcp(){const name=$('remoteName').value.trim(),url=$('remoteUrl').value.trim(),token=$('remoteToken').value.trim();if(!name||!url){toast('Enter a name and server address.',true);return}try{const r=await api('/api/add-remote',{method:'POST',body:JSON.stringify({name,url,token})});$('remoteModal').classList.remove('open');await refresh();if(r.server?.id)openServer(r.server.id);toast(r.registered?'Connected to LM Studio.':'Added, but could not connect to LM Studio.',!r.registered)}catch(e){toast(e.message,true)}}
 function openServer(id){activeServer=id;activePage='general';navigate('general');renderServerDetail()}
 function backToServers(){activeServer=null;$('serverDetail').classList.add('hide');$('generalList').classList.remove('hide');$('pageTitle').textContent='General Integrations';$('pageEyebrow').textContent=titles.general[0]}
+function workspaceControlsHtml(s){
+ const ws=s.workspace_controls;
+ if(!ws)return '';
+ if(!ws.valid)return '<div class="panel"><h2>Workspace permissions</h2><div class="notice">Unified MCP settings could not be read: '+esc(ws.error||'Unknown settings error')+'</div></div>';
+ const selectedSafe=ws.permission_mode==='safe'?'selected':'';
+ const selectedOperator=ws.permission_mode==='operator'?'selected':'';
+ const scope=ws.access_mode==='restricted'
+  ? 'Restricted to <code>'+esc(ws.allowed_root||'Configured folder')+'</code>.'
+  : '<span class="status warn">Unrestricted access</span> The workspace tools can address locations outside a selected folder.';
+ const explanation=ws.permission_mode==='operator'
+  ? 'Operator Mode is active. The edit tool can create, overwrite, move, rename, and delete files within the configured access scope.'
+  : 'Safe Mode is active. Workspace tools can read and search files, but file editing is disabled.';
+ return '<div class="panel"><div class="section-head" style="margin-top:0"><div><h2>Workspace permissions</h2><p>Built-in controls for Unified MCP.</p></div><span class="status '+(ws.permission_mode==='operator'?'warn':'good')+'">'+(ws.permission_mode==='operator'?'Operator Mode':'Safe Mode')+'</span></div><div class="field" style="max-width:320px"><label>Permission mode</label><select onchange="setWorkspaceMode(\''+esc(s.id)+'\',this.value,this)"><option value="safe" '+selectedSafe+'>Safe Mode — read and search</option><option value="operator" '+selectedOperator+'>Operator Mode — allow editing</option></select></div><div class="meta" style="margin-top:12px">Workspace scope: '+scope+'</div><div class="notice" style="margin-top:12px">'+explanation+' LM Studio may still ask you to approve tool use.</div></div>';
+}
 function renderServerDetail(){
  const s=state.servers.find(x=>x.id===activeServer);
  if(!s){backToServers();return}
  $('generalList').classList.add('hide');$('serverDetail').classList.remove('hide');
  $('pageTitle').textContent=s.name;$('pageEyebrow').textContent='MCP SERVER';
+ const workspaceHtml=workspaceControlsHtml(s);
  const tools=s.tools||[],disabled=new Set(s.disabled_tools||[]);
  let toolsHtml='';
  if(s.transport==='http'){
@@ -1384,7 +1561,30 @@ function renderServerDetail(){
  }else{
   toolsHtml=`<div class="tool-list">${tools.map(t=>`<div class="tool"><div class="tool-info"><strong>${esc(t.name)}</strong><p>${esc(t.description||'No description provided.')}</p></div><label class="switch" title="Show or hide this tool in LM Studio"><input type="checkbox" ${disabled.has(t.name)?'':'checked'} onchange="toggleTool('${esc(s.id)}','${esc(t.name)}',this.checked,this)" aria-label="Enable ${esc(t.name)}"><span class="switch-ui"></span></label></div>`).join('')}</div>`;
  }
- $('serverDetail').innerHTML=`<div class="panel"><div class="row"><button class="btn small" onclick="backToServers()">← All MCPs</button><span class="spacer"></span>${serverStatus(s)}</div><div class="section-head"><div><h2>${esc(s.name)}</h2><p>${s.transport==='http'?'Remote MCP':'Local MCP'}</p></div><label class="switch"><span>Available in LM Studio</span><input type="checkbox" ${s.enabled!==false?'checked':''} onchange="toggleServer('${esc(s.id)}',this.checked,this)"><span class="switch-ui"></span></label></div><div class="row"><span class="muted" style="font-size:12px">${s.registered?'Connected to LM Studio':'Not connected to LM Studio'}</span><span class="spacer"></span><button class="btn small" onclick="discoverTools('${esc(s.id)}')" ${s.transport==='http'?'disabled':''}>Refresh tools</button><button class="btn small danger" onclick="deleteServerById('${esc(s.id)}')">Remove MCP</button></div></div><div class="panel"><div class="section-head" style="margin-top:0"><div><h2>Available tools</h2><p>${s.transport==='http'?'Choose remote tools in LM Studio.':'Switch off any tool you do not want this MCP to provide.'}</p></div></div>${toolsHtml}</div><div class="panel"><h2>Tool approvals</h2><p>LM Studio manages tool approvals. When it asks, choose <b>Allow once</b> or <b>Always allow</b>. Saved choices are managed in LM Studio under <b>App Settings → Tools &amp; Integrations</b>.</p><div class="row" style="margin-top:12px"><button class="btn small" onclick="openLmStudio()">Open LM Studio</button></div></div>`;
+ $('serverDetail').innerHTML=`<div class="panel"><div class="row"><button class="btn small" onclick="backToServers()">← All MCPs</button><span class="spacer"></span>${serverStatus(s)}</div><div class="section-head"><div><h2>${esc(s.name)}</h2><p>${s.transport==='http'?'Remote MCP':'Local MCP'}</p></div><label class="switch"><span>Available in LM Studio</span><input type="checkbox" ${s.enabled!==false?'checked':''} onchange="toggleServer('${esc(s.id)}',this.checked,this)"><span class="switch-ui"></span></label></div><div class="row"><span class="muted" style="font-size:12px">${s.registered?'Connected to LM Studio':'Not connected to LM Studio'}</span><span class="spacer"></span><button class="btn small" onclick="discoverTools('${esc(s.id)}')" ${s.transport==='http'?'disabled':''}>Refresh tools</button><button class="btn small danger" onclick="deleteServerById('${esc(s.id)}')">Remove MCP</button></div></div>${workspaceHtml}<div class="panel"><div class="section-head" style="margin-top:0"><div><h2>Available tools</h2><p>${s.transport==='http'?'Choose remote tools in LM Studio.':'Switch off any tool you do not want this MCP to provide.'}</p></div></div>${toolsHtml}</div><div class="panel"><h2>Tool approvals</h2><p>LM Studio manages tool approvals. When it asks, choose <b>Allow once</b> or <b>Always allow</b>. Saved choices are managed in LM Studio under <b>App Settings → Tools &amp; Integrations</b>.</p><div class="row" style="margin-top:12px"><button class="btn small" onclick="openLmStudio()">Open LM Studio</button></div></div>`;
+}
+async function setWorkspaceMode(id,mode,control){
+ if(mode==='operator'&&!confirm('Enable Operator Mode? This makes the edit tool available to the model. It can create, overwrite, move, rename, and delete files within the configured workspace scope. Continue?')){
+  if(activeServer===id)renderServerDetail();
+  return;
+ }
+ if(control)control.disabled=true;
+ try{
+  await api('/api/servers/'+encodeURIComponent(id)+'/workspace-mode',{method:'POST',body:JSON.stringify({permission_mode:mode})});
+  let probe=null,probeError='';
+  try{probe=await api('/api/servers/'+encodeURIComponent(id)+'/test',{method:'POST',body:'{}'});}
+  catch(e){probeError=e.message;}
+  await refresh();
+  if(activeServer===id)renderServerDetail();
+  let message='Workspace permission set to '+(mode==='operator'?'Operator Mode':'Safe Mode')+'.';
+  if(probe)message+=' '+(probe.message||'Tool discovery refreshed.');
+  if(probeError)message+=' Settings were saved, but tool discovery failed: '+probeError;
+  message+=' Reconnect this MCP in LM Studio if the live tool list does not update.';
+  toast(message,!!probeError);
+ }catch(e){
+  toast(e.message,true);
+  if(activeServer===id)renderServerDetail();
+ }
 }
 async function discoverTools(id){try{toast('Checking available tools…');const r=await api('/api/servers/'+encodeURIComponent(id)+'/test',{method:'POST',body:'{}'});await refresh();if(activeServer===id)renderServerDetail();toast(r.message||'Tool list refreshed.')}catch(e){toast(e.message,true)}}
 async function toggleTool(id,name,enabled,control){if(control)control.disabled=true;try{await api('/api/servers/'+encodeURIComponent(id)+'/tool',{method:'POST',body:JSON.stringify({name,enabled})});await refresh();renderServerDetail();toast(enabled?'Tool enabled.':'Tool disabled.')}catch(e){toast(e.message,true);if(control)control.checked=!enabled; if(control)control.disabled=false}}
@@ -1609,6 +1809,18 @@ class Handler(BaseHTTPRequestHandler):
                     imported += 1
                 save_config(cfg)
                 self._json(200, {"imported": imported})
+                return
+            workspace_mode_match = re.fullmatch(r"/api/servers/([^/]+)/workspace-mode", path)
+            if workspace_mode_match:
+                sid = unquote(workspace_mode_match.group(1))
+                cfg = load_config()
+                server = next((item for item in cfg["servers"] if item.get("id") == sid), None)
+                if not server:
+                    raise KeyError("MCP server not found.")
+                permission_mode = str(payload.get("permission_mode", "")).strip().lower()
+                result = set_unified_workspace_permission(server, permission_mode)
+                log("INFO", f"Set Unified MCP '{server.get('name', sid)}' to {permission_mode} mode.")
+                self._json(200, result)
                 return
             tool_match = re.fullmatch(r"/api/servers/([^/]+)/tool", path)
             if tool_match:
