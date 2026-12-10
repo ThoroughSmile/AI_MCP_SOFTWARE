@@ -33,11 +33,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 from urllib.request import Request, urlopen
 
 APP_NAME = "MCP Manager"
-APP_VERSION = "0.3.4"
+APP_VERSION = "0.3.5"
 MCP_PROTOCOL_VERSION = "2025-11-25"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("MCP_MANAGER_PORT", "8766"))
@@ -61,6 +61,43 @@ CONFIG_LOCK = threading.RLock()
 LOG_LOCK = threading.RLock()
 LOGS: deque[dict[str, str]] = deque(maxlen=400)
 PLUGIN_MODULES: dict[str, Any] = {}
+
+
+MEMORY_BRIDGE_SCRIPT = r'''
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+async function readInput() {
+  const chunks = [];
+  for await (const chunk of process.stdin) chunks.push(chunk);
+  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  return raw ? JSON.parse(raw) : {};
+}
+
+async function main() {
+  const [storePath, action] = process.argv.slice(1);
+  if (!storePath || !action) throw new Error('Memory bridge arguments are incomplete.');
+  const payload = await readInput();
+  const store = await import(pathToFileURL(path.resolve(storePath)).href);
+  let result;
+  switch (action) {
+    case 'state': result = store.initializeAndGetState(); break;
+    case 'memories': result = { fileName: payload.fileName, memories: store.listMemories(payload.fileName) }; break;
+    case 'active': result = store.setActiveMemoryFile(payload.fileName); break;
+    case 'create_file': result = store.createMemoryFile(payload.label); break;
+    case 'save': result = store.saveMemory(payload); break;
+    case 'delete': result = store.deleteMemory(payload.fileName, payload.id); break;
+    case 'copy': result = store.copyMemories(payload.sourceFileName, payload.targetFileName, payload.ids); break;
+    default: throw new Error('Unsupported memory operation.');
+  }
+  process.stdout.write(JSON.stringify({ ok: true, result }) + '\n');
+}
+main().catch((error) => {
+  process.stdout.write(JSON.stringify({ ok: false, error: error.message || String(error) }) + '\n');
+  process.exitCode = 1;
+});
+'''
+
 
 
 def log(level: str, message: str) -> None:
@@ -1464,6 +1501,72 @@ def set_unified_workspace_permission(server: dict[str, Any], permission_mode: st
     }
 
 
+
+def unified_memory_location(server: dict[str, Any]) -> tuple[Path, Path, dict[str, str]] | None:
+    """Return the memory store for a recognized local Unified MCP installation."""
+    location = unified_workspace_location(server)
+    if not location:
+        return None
+    project_dir, _settings_path, env = location
+    store_path = project_dir / "memory-store.mjs"
+    if not store_path.is_file():
+        return None
+    return project_dir, store_path, env
+
+
+def run_unified_memory(server_id: str, action: str, payload: dict[str, Any] | None = None) -> Any:
+    """Call Unified MCP's existing memory-store module; do not duplicate its SQLite logic."""
+    allowed_actions = {"state", "memories", "active", "create_file", "save", "delete", "copy"}
+    if action not in allowed_actions:
+        raise ValueError("Unsupported memory operation.")
+    config = load_config()
+    server = next((item for item in config["servers"] if item.get("id") == server_id), None)
+    if not server:
+        raise KeyError("MCP server not found.")
+    location = unified_memory_location(server)
+    if not location:
+        raise ValueError("This server is not a supported local Unified MCP installation.")
+    project_dir, store_path, server_env = location
+
+    bridge_env = os.environ.copy()
+    bridge_env.update(server_env)
+    configured_command = str(server.get("command", "")).strip().strip('"')
+    configured_path = Path(configured_command).expanduser() if configured_command else None
+    node_command = ""
+    if configured_path and configured_path.is_file() and configured_path.name.casefold() in {"node", "node.exe"}:
+        node_command = str(configured_path)
+    if not node_command and Path(configured_command).name.casefold() in {"node", "node.exe"}:
+        node_command = shutil.which(configured_command, path=bridge_env.get("PATH", ""))
+    if not node_command:
+        node_command = shutil.which("node", path=bridge_env.get("PATH", "")) or shutil.which("node.exe", path=bridge_env.get("PATH", ""))
+    if not node_command:
+        raise RuntimeError("Node.js could not be found. Unified MCP requires Node.js to manage its memory store.")
+
+    try:
+        process = subprocess.run(
+            [node_command, "--input-type=module", "-e", MEMORY_BRIDGE_SCRIPT, str(store_path), action],
+            input=json.dumps(payload or {}, ensure_ascii=False),
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            cwd=str(project_dir), env=bridge_env, timeout=30, check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("The memory operation timed out. The memory database may be busy; refresh and try again.") from exc
+
+    response = None
+    output = process.stdout.strip()
+    if output:
+        try:
+            response = json.loads(output.splitlines()[-1])
+        except json.JSONDecodeError:
+            response = None
+    if not isinstance(response, dict) or not response.get("ok") or process.returncode != 0:
+        message = response.get("error") if isinstance(response, dict) else ""
+        if not message:
+            message = process.stderr.strip() or "The Unified MCP memory operation failed."
+        raise RuntimeError(message[:1000])
+    return response.get("result")
+
+
 def public_state() -> dict[str, Any]:
     config = load_config()
     servers = []
@@ -1479,8 +1582,13 @@ def public_state() -> dict[str, Any]:
         if workspace_controls:
             entry["workspace_controls"] = workspace_controls
         servers.append(entry)
+    memory_servers = []
+    for server in config["servers"]:
+        if unified_memory_location(server):
+            memory_servers.append({"id": server.get("id", ""), "name": server.get("name", "Unified MCP")})
     return {
         "servers": servers,
+        "memory_servers": memory_servers,
         "integrations": integrations_catalog(),
         "lmstudio": lmstudio_status(),
         "app": {"name": APP_NAME, "version": APP_VERSION},
@@ -1490,12 +1598,17 @@ def public_state() -> dict[str, Any]:
 HTML = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MCP Manager</title>
 <style>
-:root{color-scheme:dark;--bg:#0b1020;--panel:#121c31;--panel2:#182540;--line:#293956;--text:#edf2ff;--muted:#9aaac5;--accent:#8c9cff;--good:#69d6bf;--bad:#f28b98;--warn:#e9bd71}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 70% -10%,#25365e 0,transparent 42%),var(--bg);color:var(--text);font:14px/1.5 Inter,ui-sans-serif,system-ui,"Segoe UI",sans-serif}button,input,select{font:inherit}button{cursor:pointer}.shell{display:grid;grid-template-columns:230px 1fr;min-height:100vh}.sidebar{padding:24px 16px;border-right:1px solid var(--line);background:#091020e8;display:flex;flex-direction:column;gap:24px}.brand{display:flex;align-items:center;gap:11px;padding:0 8px}.mark{width:39px;height:39px;border-radius:12px;background:linear-gradient(135deg,#8998ff,#5cd0bb);display:grid;place-items:center;color:#091020;font-weight:900;font-size:19px}.brand strong{font-size:15px}.brand small{display:block;color:var(--muted);font-size:11px}.nav-label{color:#7183a2;text-transform:uppercase;letter-spacing:.13em;font-size:10px;font-weight:800;padding:0 10px;margin-bottom:7px}.nav{display:grid;gap:5px}.nav button{border:1px solid transparent;background:none;color:#aab8d2;padding:11px 12px;text-align:left;border-radius:11px;display:flex;gap:11px;align-items:center}.nav button:hover,.nav button.active{background:#253456;border-color:#40527b;color:white}.ico{width:19px;text-align:center}.side-bottom{margin-top:auto;color:#7485a1;font-size:11px;border-top:1px solid var(--line);padding:14px 9px}.main{padding:29px 38px 55px;max-width:1500px;width:100%;margin:auto;min-width:0}.topbar{display:flex;justify-content:space-between;align-items:center;gap:14px;margin-bottom:25px}.eyebrow{color:#879abe;text-transform:uppercase;letter-spacing:.13em;font-size:10px;font-weight:800}.topbar h1{font-size:27px;letter-spacing:-.04em;margin:4px 0 0}.actions{display:flex;gap:9px;align-items:center}.btn{border:1px solid #394b6c;background:#1b2a47;color:#eef2ff;padding:9px 13px;border-radius:10px;font-weight:650}.btn:hover{border-color:#8495ff;background:#26395c}.btn.primary{background:linear-gradient(135deg,#8e9cff,#6f82e5);border:0;color:#0b1224}.btn.danger{border-color:#754451;background:#38212d;color:#ffc7ce}.btn.small{font-size:12px;padding:6px 9px}.btn:disabled{opacity:.5;cursor:not-allowed}.pill{border:1px solid var(--line);background:#131e33;padding:7px 11px;border-radius:99px;color:#bdcae0;font-size:11px}.grid{display:grid;gap:15px}.stats{grid-template-columns:repeat(3,minmax(0,1fr));margin:18px 0}.stat,.panel,.server-card,.integration-card{background:linear-gradient(145deg,#141f35,#10192c);border:1px solid var(--line);border-radius:16px}.stat{padding:17px 19px}.stat label{color:var(--muted);font-size:12px}.stat strong{display:block;font-size:29px;margin-top:6px}.hero{padding:24px 25px;border-radius:18px;background:linear-gradient(110deg,#2a3962,#1b4051 68%,#182e43);border:1px solid #4a5d83;display:flex;justify-content:space-between;align-items:center;gap:17px}.hero h2{font-size:22px;margin:4px 0 6px}.hero p{margin:0;color:#c7d2e4;max-width:700px}.panel{padding:20px;margin-bottom:15px}.panel h2,.panel h3{margin:0 0 5px}.panel p{margin:0;color:var(--muted)}.section-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:22px 0 12px}.section-head h2{font-size:16px;margin:0}.section-head p{font-size:12px;margin:3px 0 0}.server-grid,.integration-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.server-card,.integration-card{padding:17px;min-width:0}.card-head{display:flex;align-items:flex-start;gap:11px}.icon{width:40px;height:40px;flex:none;border-radius:12px;background:#243451;display:grid;place-items:center;font-size:19px}.card-title{flex:1;min-width:0}.card-title strong{display:block;overflow-wrap:anywhere}.card-title small{font-size:11px;color:var(--muted)}.status{font-size:10px;font-weight:800;padding:4px 8px;border-radius:99px;background:#2a3448;color:#c3cce0;white-space:nowrap}.status.good{background:#183c3a;color:#78e0c9}.status.warn{background:#49391f;color:#f4d28d}.status.bad{background:#482630;color:#ff9eaa}.meta{display:flex;flex-wrap:wrap;gap:8px;color:#91a2c0;font-size:11px;margin:13px 0}.card-actions{display:flex;gap:7px;flex-wrap:wrap}.empty{border:1px dashed #3d4e70;border-radius:15px;padding:34px 22px;text-align:center;background:#10192b88}.empty h3{margin:0 0 5px}.empty p{color:var(--muted);max-width:520px;margin:0 auto 15px}.row{display:flex;align-items:center;gap:10px}.spacer{flex:1}.notice{padding:11px 13px;background:#1b2b44;border:1px solid #354a6d;border-radius:11px;color:#bdcce2;font-size:12px;margin:13px 0}.notice.warn{background:#3b3020;border-color:#705a36;color:#f1d8a8}.field{display:grid;gap:6px;margin:13px 0}.field label{font-size:12px;font-weight:700;color:#c8d3e7}.field small{font-size:11px;color:#92a3c0}.field input,.field select{width:100%;background:#0b1426;border:1px solid #364866;border-radius:9px;padding:10px;color:var(--text)}.modal-backdrop{display:none;position:fixed;inset:0;background:#030713cc;z-index:20;align-items:center;justify-content:center;padding:18px}.modal-backdrop.open{display:flex}.modal{background:#121d32;border:1px solid #475a7c;border-radius:17px;padding:22px;width:min(600px,100%);max-height:92vh;overflow:auto}.modal-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:9px}.modal-head h2{margin:0;font-size:19px}.close{border:0;background:none;color:#a8b6ce;font-size:24px}.modal-foot{display:flex;justify-content:space-between;gap:10px;align-items:center;margin-top:18px}.tool-list{display:grid;gap:8px;margin-top:12px}.tool{display:flex;align-items:center;gap:12px;background:#0d1729;border:1px solid #2d3f5e;border-radius:10px;padding:12px}.tool-info{flex:1;min-width:0}.tool-info strong{display:block;overflow-wrap:anywhere}.tool-info p{font-size:11px;color:var(--muted);margin:3px 0 0}.switch{position:relative;display:inline-flex;align-items:center;gap:9px;cursor:pointer}.switch input{position:absolute;opacity:0;width:1px;height:1px}.switch-ui{width:42px;height:24px;background:#3a4962;border-radius:99px;position:relative;transition:.15s}.switch-ui:after{content:"";position:absolute;width:18px;height:18px;left:3px;top:3px;border-radius:50%;background:white;transition:.15s}.switch input:checked+.switch-ui{background:#348c7c}.switch input:checked+.switch-ui:after{transform:translateX(18px)}.switch input:focus-visible+.switch-ui{outline:2px solid var(--accent);outline-offset:3px}.frame-wrap{height:62vh;min-height:380px;border:1px solid #344664;border-radius:12px;overflow:hidden;background:#080e19}.frame-wrap iframe{width:100%;height:100%;border:0;background:white}.hide{display:none!important}.muted{color:var(--muted)}.toast{display:none;position:fixed;right:22px;bottom:22px;z-index:30;background:#203451;border:1px solid #52698f;padding:12px 15px;border-radius:11px;max-width:460px}.toast.show{display:block}.toast.error{border-color:#a95767;color:#ffc1ca}.range-row{display:flex;align-items:center;gap:14px}.range-row input{flex:1}.range-value{min-width:70px;text-align:right;color:#dce5ff;font-variant-numeric:tabular-nums}
+:root{color-scheme:dark;--bg:#0b1020;--panel:#121c31;--panel2:#182540;--line:#293956;--text:#edf2ff;--muted:#9aaac5;--accent:#8c9cff;--good:#69d6bf;--bad:#f28b98;--warn:#e9bd71}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 70% -10%,#25365e 0,transparent 42%),var(--bg);color:var(--text);font:14px/1.5 Inter,ui-sans-serif,system-ui,"Segoe UI",sans-serif}button,input,select{font:inherit}button{cursor:pointer}.shell{display:grid;grid-template-columns:230px 1fr;min-height:100vh}.sidebar{padding:24px 16px;border-right:1px solid var(--line);background:#091020e8;display:flex;flex-direction:column;gap:24px}.brand{display:flex;align-items:center;gap:11px;padding:0 8px}.mark{width:39px;height:39px;border-radius:12px;background:linear-gradient(135deg,#8998ff,#5cd0bb);display:grid;place-items:center;color:#091020;font-weight:900;font-size:19px}.brand strong{font-size:15px}.brand small{display:block;color:var(--muted);font-size:11px}.nav-label{color:#7183a2;text-transform:uppercase;letter-spacing:.13em;font-size:10px;font-weight:800;padding:0 10px;margin-bottom:7px}.nav{display:grid;gap:5px}.nav button{border:1px solid transparent;background:none;color:#aab8d2;padding:11px 12px;text-align:left;border-radius:11px;display:flex;gap:11px;align-items:center}.nav button:hover,.nav button.active{background:#253456;border-color:#40527b;color:white}.ico{width:19px;text-align:center}.side-bottom{margin-top:auto;color:#7485a1;font-size:11px;border-top:1px solid var(--line);padding:14px 9px}.main{padding:29px 38px 55px;max-width:1500px;width:100%;margin:auto;min-width:0}.topbar{display:flex;justify-content:space-between;align-items:center;gap:14px;margin-bottom:25px}.eyebrow{color:#879abe;text-transform:uppercase;letter-spacing:.13em;font-size:10px;font-weight:800}.topbar h1{font-size:27px;letter-spacing:-.04em;margin:4px 0 0}.actions{display:flex;gap:9px;align-items:center}.btn{border:1px solid #394b6c;background:#1b2a47;color:#eef2ff;padding:9px 13px;border-radius:10px;font-weight:650}.btn:hover{border-color:#8495ff;background:#26395c}.btn.primary{background:linear-gradient(135deg,#8e9cff,#6f82e5);border:0;color:#0b1224}.btn.danger{border-color:#754451;background:#38212d;color:#ffc7ce}.btn.small{font-size:12px;padding:6px 9px}.btn:disabled{opacity:.5;cursor:not-allowed}.pill{border:1px solid var(--line);background:#131e33;padding:7px 11px;border-radius:99px;color:#bdcae0;font-size:11px}.grid{display:grid;gap:15px}.stats{grid-template-columns:repeat(3,minmax(0,1fr));margin:18px 0}.stat,.panel,.server-card,.integration-card{background:linear-gradient(145deg,#141f35,#10192c);border:1px solid var(--line);border-radius:16px}.stat{padding:17px 19px}.stat label{color:var(--muted);font-size:12px}.stat strong{display:block;font-size:29px;margin-top:6px}.hero{padding:24px 25px;border-radius:18px;background:linear-gradient(110deg,#2a3962,#1b4051 68%,#182e43);border:1px solid #4a5d83;display:flex;justify-content:space-between;align-items:center;gap:17px}.hero h2{font-size:22px;margin:4px 0 6px}.hero p{margin:0;color:#c7d2e4;max-width:700px}.panel{padding:20px;margin-bottom:15px}.panel h2,.panel h3{margin:0 0 5px}.panel p{margin:0;color:var(--muted)}.section-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:22px 0 12px}.section-head h2{font-size:16px;margin:0}.section-head p{font-size:12px;margin:3px 0 0}.server-grid,.integration-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.server-card,.integration-card{padding:17px;min-width:0}.card-head{display:flex;align-items:flex-start;gap:11px}.icon{width:40px;height:40px;flex:none;border-radius:12px;background:#243451;display:grid;place-items:center;font-size:19px}.card-title{flex:1;min-width:0}.card-title strong{display:block;overflow-wrap:anywhere}.card-title small{font-size:11px;color:var(--muted)}.status{font-size:10px;font-weight:800;padding:4px 8px;border-radius:99px;background:#2a3448;color:#c3cce0;white-space:nowrap}.status.good{background:#183c3a;color:#78e0c9}.status.warn{background:#49391f;color:#f4d28d}.status.bad{background:#482630;color:#ff9eaa}.meta{display:flex;flex-wrap:wrap;gap:8px;color:#91a2c0;font-size:11px;margin:13px 0}.card-actions{display:flex;gap:7px;flex-wrap:wrap}.empty{border:1px dashed #3d4e70;border-radius:15px;padding:34px 22px;text-align:center;background:#10192b88}.empty h3{margin:0 0 5px}.empty p{color:var(--muted);max-width:520px;margin:0 auto 15px}.row{display:flex;align-items:center;gap:10px}.spacer{flex:1}.notice{padding:11px 13px;background:#1b2b44;border:1px solid #354a6d;border-radius:11px;color:#bdcce2;font-size:12px;margin:13px 0}.notice.warn{background:#3b3020;border-color:#705a36;color:#f1d8a8}.field{display:grid;gap:6px;margin:13px 0}.field label{font-size:12px;font-weight:700;color:#c8d3e7}.field small{font-size:11px;color:#92a3c0}.field input,.field select{width:100%;background:#0b1426;border:1px solid #364866;border-radius:9px;padding:10px;color:var(--text)}.modal-backdrop{display:none;position:fixed;inset:0;background:#030713cc;z-index:20;align-items:center;justify-content:center;padding:18px}.modal-backdrop.open{display:flex}.modal{background:#121d32;border:1px solid #475a7c;border-radius:17px;padding:22px;width:min(600px,100%);max-height:92vh;overflow:auto}.modal-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:9px}.modal-head h2{margin:0;font-size:19px}.close{border:0;background:none;color:#a8b6ce;font-size:24px}.modal-foot{display:flex;justify-content:space-between;gap:10px;align-items:center;margin-top:18px}.tool-list{display:grid;gap:8px;margin-top:12px}.tool{display:flex;align-items:center;gap:12px;background:#0d1729;border:1px solid #2d3f5e;border-radius:10px;padding:12px}.tool-info{flex:1;min-width:0}.tool-info strong{display:block;overflow-wrap:anywhere}.tool-info p{font-size:11px;color:var(--muted);margin:3px 0 0}.switch{position:relative;display:inline-flex;align-items:center;gap:9px;cursor:pointer}.switch input{position:absolute;opacity:0;width:1px;height:1px}.switch-ui{width:42px;height:24px;background:#3a4962;border-radius:99px;position:relative;transition:.15s}.switch-ui:after{content:"";position:absolute;width:18px;height:18px;left:3px;top:3px;border-radius:50%;background:white;transition:.15s}.switch input:checked+.switch-ui{background:#348c7c}.switch input:checked+.switch-ui:after{transform:translateX(18px)}.switch input:focus-visible+.switch-ui{outline:2px solid var(--accent);outline-offset:3px}.frame-wrap{height:62vh;min-height:380px;border:1px solid #344664;border-radius:12px;overflow:hidden;background:#080e19}.frame-wrap iframe{width:100%;height:100%;border:0;background:white}
+
+.memory-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:15px;align-items:start}.memory-profile-list{display:grid;gap:6px;margin:12px 0 20px}.memory-profile{display:flex;align-items:center;gap:10px;width:100%;padding:10px 11px;border:1px solid #2d3f5e;border-radius:10px;background:#0d1729;color:var(--text);text-align:left}.memory-profile:hover,.memory-profile.selected{border-color:#7789e8;background:#1d2c4b}.memory-profile span:first-child{flex:1;min-width:0}.memory-profile small{display:block;color:var(--muted);font-size:10px}.memory-profile .active-dot{width:8px;height:8px;flex:none;border-radius:50%;background:#43516b}.memory-profile.active .active-dot{background:var(--good)}.memory-tools{display:grid;grid-template-columns:minmax(0,1fr) 135px;gap:8px;margin:12px 0}.memory-tools input,.memory-tools select,.memory-new-file input{min-width:0;background:#0b1426;border:1px solid #364866;border-radius:9px;padding:9px;color:var(--text)}.memory-new-file{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:7px;margin-top:10px}.memory-list{display:grid;gap:7px;max-height:560px;overflow:auto;margin-top:10px}.memory-row{display:flex;align-items:flex-start;gap:10px;padding:11px;background:#0d1729;border:1px solid #2d3f5e;border-radius:10px;cursor:pointer}.memory-row.selected{border-color:#7789e8;background:#1c2b49}.memory-row input{margin-top:4px}.memory-row-main{flex:1;min-width:0}.memory-row-main strong{display:block;overflow-wrap:anywhere}.memory-row-main small{display:block;color:var(--muted);font-size:10px;margin-top:3px}.memory-date{color:var(--muted);font-size:10px;white-space:nowrap}.memory-category{display:inline-block;margin-right:7px;padding:2px 6px;border-radius:99px;background:#253451;color:#c6d3ed;font-size:9px;text-transform:uppercase;letter-spacing:.04em}.memory-editor textarea{width:100%;min-height:220px;resize:vertical;background:#0b1426;border:1px solid #364866;border-radius:9px;padding:10px;color:var(--text);font:inherit}.memory-editor .field{margin:10px 0}.memory-selection{display:flex;align-items:center;gap:9px;flex-wrap:wrap;color:var(--muted);font-size:11px}.memory-selection .spacer{flex:1}.memory-paste{display:flex;align-items:center;justify-content:space-between;gap:10px}.memory-muted{color:var(--muted);font-size:11px;overflow-wrap:anywhere}
+@media(max-width:1050px){.memory-layout{grid-template-columns:1fr}}@media(max-width:680px){.memory-tools{grid-template-columns:1fr}.memory-new-file{grid-template-columns:1fr}}
+.field textarea{width:100%;background:#0b1426;border:1px solid #364866;border-radius:9px;padding:10px;color:var(--text);font:inherit;resize:vertical}.hide{display:none!important}.muted{color:var(--muted)}.toast{display:none;position:fixed;right:22px;bottom:22px;z-index:30;background:#203451;border:1px solid #52698f;padding:12px 15px;border-radius:11px;max-width:460px}.toast.show{display:block}.toast.error{border-color:#a95767;color:#ffc1ca}.range-row{display:flex;align-items:center;gap:14px}.range-row input{flex:1}.range-value{min-width:70px;text-align:right;color:#dce5ff;font-variant-numeric:tabular-nums}
 @media(max-width:980px){.shell{grid-template-columns:205px 1fr}.main{padding:23px}.server-grid,.integration-grid{grid-template-columns:1fr}}@media(max-width:680px){.shell{display:block}.sidebar{padding:14px;gap:12px;border-right:0;border-bottom:1px solid var(--line)}.nav{display:flex;overflow-x:auto}.nav-label,.side-bottom{display:none}.nav button{white-space:nowrap;padding:8px 10px}.main{padding:19px 13px 40px}.topbar h1{font-size:22px}.stats{grid-template-columns:1fr}.hero{align-items:flex-start;flex-direction:column}.pill{display:none}}
 </style></head><body>
 <div class="shell"><aside class="sidebar"><div class="brand"><div class="mark">M</div><div><strong>MCP Manager</strong><small>Local AI tool control</small></div></div><div><div class="nav-label">Manager</div><nav class="nav">
 <button class="active" data-page="overview" onclick="navigate('overview')"><span class="ico">⌂</span>Overview</button>
 <button data-page="general" onclick="navigate('general')"><span class="ico">🔌</span>General Integrations</button>
+<button data-page="memory" onclick="navigate('memory')"><span class="ico">▤</span>Memory</button>
 <button data-page="specialized" onclick="navigate('specialized')"><span class="ico">🧩</span>Specialized Integrations</button>
 </nav></div><div class="side-bottom"><div id="sideLmStatus">Checking LM Studio…</div><div id="sideVersion">MCP Manager</div></div></aside>
 <main class="main"><header class="topbar"><div><div class="eyebrow" id="pageEyebrow">LOCAL AI TOOL CONTROL</div><h1 id="pageTitle">Overview</h1></div><div class="actions"><span class="pill" id="lmPill">LM Studio · Checking</span><button class="btn small" onclick="refresh()">↻ Refresh</button></div></header>
@@ -1504,6 +1617,44 @@ HTML = r'''<!doctype html>
 <div class="panel" id="lmPanel"><div class="row"><div><h2>LM Studio</h2><p id="lmStatusText">Checking for LM Studio…</p></div><span class="spacer"></span><span class="status" id="lmStatusBadge">Checking</span></div><div class="meta" id="lmMeta"></div><div class="row" id="lmActions"></div><div id="lmConnectHint" class="notice hide">Select the folder that contains the LM Studio application.</div></div>
 <div class="section-head"><div><h2>Your MCP servers</h2><p>Open a server to manage its tools.</p></div><button class="btn small" onclick="navigate('general')">View all</button></div><div id="recentServers" class="grid server-grid"></div></section>
 <section id="page-general" class="hide"><div id="generalList"><div class="panel"><div class="row"><div><h2>General Integrations</h2><p>Add an MCP folder or connect a remote server.</p></div><span class="spacer"></span><button class="btn primary" onclick="chooseMcpFolder()">＋ Add MCP folder</button><button class="btn" onclick="openRemoteModal()">Add remote MCP</button></div><div class="row" style="margin-top:12px"><button class="btn small" onclick="importFromLM()">Import existing LM Studio MCPs</button></div></div><div id="generalServers" class="grid server-grid"></div></div><div id="serverDetail" class="hide"></div></section>
+
+<section id="page-memory" class="hide">
+  <div class="panel">
+    <div class="row" style="flex-wrap:wrap">
+      <div><h2>Memory</h2><p>Manage the same memory files used by Unified MCP and your local models.</p></div>
+      <span class="spacer"></span>
+      <label class="field" style="min-width:220px;margin:0"><span class="muted">Unified MCP</span><select id="memoryServerSelect"></select></label>
+      <button class="btn small" id="memoryRefreshButton">↻ Refresh</button>
+    </div>
+    <div class="memory-muted" id="memoryServerMeta" style="margin-top:8px"></div>
+    <div id="memoryActiveBanner" class="notice" style="margin-top:12px"><strong>Active for model:</strong> Loading… <button class="btn small" id="memoryUseActiveButton" disabled>Use this file for model</button></div>
+  </div>
+  <div id="memoryUnavailable" class="empty hide"><h3>No Unified MCP memory store found</h3><p>Add a local Unified MCP server under General Integrations. Its existing memory store will appear here automatically.</p><button class="btn primary" onclick="navigate('general')">Open General Integrations</button></div>
+  <div id="memoryWorkspace" class="memory-layout hide">
+    <section class="panel">
+      <div class="section-head" style="margin-top:0"><div><h2>Memory files</h2><p id="memoryHomePath" class="memory-muted"></p></div></div>
+      <div id="memoryProfileList" class="memory-profile-list"></div>
+      <div class="memory-new-file"><input id="memoryNewFileName" maxlength="70" placeholder="New memory file name" aria-label="New memory file name"><button class="btn small" id="memoryCreateFileButton">＋ Create</button></div>
+      <div class="section-head"><div><h2>Saved memories</h2><p id="memoryCount" class="memory-muted">Loading…</p></div></div>
+      <div class="memory-tools"><input id="memorySearch" type="search" placeholder="Search memories…" autocomplete="off"><select id="memoryCategoryFilter" aria-label="Filter category"><option value="all">All types</option><option value="general">General</option><option value="project">Project</option><option value="progress">Progress</option></select></div>
+      <div class="memory-selection"><label><input type="checkbox" id="memorySelectAll"> Select all</label><span class="spacer"></span><span id="memorySelectedCount">0 selected</span><button class="btn small" id="memoryCopyButton" disabled>Copy</button></div>
+      <div id="memoryList" class="memory-list"><div class="empty">Loading memories…</div></div>
+      <div id="memoryPasteBar" class="notice memory-paste hide"><span id="memoryClipboardLabel">No memories copied</span><button class="btn primary small" id="memoryPasteButton" disabled>Paste here</button></div>
+    </section>
+    <section class="panel memory-editor">
+      <div class="section-head" style="margin-top:0"><div><h2 id="memoryEditorHeading">New memory</h2><p id="memoryEditorSubheading" class="memory-muted">Create an entry in the selected memory file.</p></div><span class="status" id="memoryEditState">NEW</span></div>
+      <div class="field"><label for="memoryTitle">Title</label><input id="memoryTitle" maxlength="120" placeholder="Memory title"></div>
+      <div class="row" style="gap:12px;align-items:flex-start">
+        <div class="field" style="flex:1"><label for="memoryCategory">Category</label><select id="memoryCategory"><option value="general">General</option><option value="project">Project</option><option value="progress">Progress</option></select></div>
+        <div class="field" style="flex:1"><label for="memoryScope">Scope (optional)</label><input id="memoryScope" maxlength="120" placeholder="e.g. AdventureBot"></div>
+      </div>
+      <div class="field"><label for="memoryContent">Content</label><textarea id="memoryContent" maxlength="6000" placeholder="Write the information this memory should preserve…"></textarea><small id="memoryContentLength">0 / 6,000</small></div>
+      <div class="row" style="justify-content:space-between;margin-top:15px;flex-wrap:wrap"><div class="row"><button class="btn small danger" id="memoryDeleteButton" disabled>Delete</button><button class="btn small" id="memoryClearButton">Clear</button></div><button class="btn primary" id="memorySaveButton">Save memory</button></div>
+      <div class="notice" style="margin-top:18px">Memory files remain separate. Copy duplicates selected entries into another file; the originals stay in place. The active file is the one Unified MCP uses for model recall and memory saving.</div>
+    </section>
+  </div>
+</section>
+
 <section id="page-specialized" class="hide"><div class="panel"><div class="row"><div><h2>Specialized Integrations</h2><p>Add-on dashboards for MCPs that need extra settings or custom controls.</p></div><span class="spacer"></span><button class="btn primary" onclick="openExtensionChooser()">＋ Install integration</button><input id="extensionFile" type="file" accept=".zip,application/zip" class="hide" onchange="installExtension(event)"></div><p class="muted" style="font-size:12px;margin-top:10px">Select a ZIP package for a specialized integration. To add an MCP server folder, use General Integrations instead.</p></div><div id="specializedCards" class="grid integration-grid"></div><div id="specializedDetail" class="hide"></div></section>
 </main></div>
 <div class="modal-backdrop" id="folderPreviewModal"><div class="modal"><div class="modal-head"><h2 id="folderPreviewTitle">MCP found</h2><button class="close" onclick="closeFolderPreview()">×</button></div><div id="folderPreviewBody"></div><div class="modal-foot"><button class="btn" onclick="closeFolderPreview()">Cancel</button><button class="btn primary" id="addFolderButton" onclick="addSelectedFolder()">Add to LM Studio</button></div></div></div>
@@ -1512,18 +1663,119 @@ HTML = r'''<!doctype html>
 <div class="toast" id="toast"></div>
 <script>
 const $=id=>document.getElementById(id);let state={servers:[],integrations:[],lmstudio:{}};let activePage='overview',activeServer=null,activeIntegration=null,activeIntegrationServer='',pendingFolder=null;
-const titles={overview:['LOCAL AI TOOL CONTROL','Overview'],general:['YOUR MCP SERVERS','General Integrations'],specialized:['CUSTOM MCP DASHBOARDS','Specialized Integrations']};
+const titles={overview:['LOCAL AI TOOL CONTROL','Overview'],general:['YOUR MCP SERVERS','General Integrations'],memory:['UNIFIED MCP MEMORY','Memory'],specialized:['CUSTOM MCP DASHBOARDS','Specialized Integrations']};
 function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function toast(message,error=false){const t=$('toast');t.textContent=message;t.className='toast show'+(error?' error':'');setTimeout(()=>t.className='toast',5000)}
 async function api(path,opts={}){const response=await fetch(path,{headers:{'Content-Type':'application/json',...(opts.headers||{})},...opts});const data=await response.json().catch(()=>({error:'Unexpected server response.'}));if(!response.ok)throw new Error(data.error||'Request failed.');return data}
 function goGeneralAdd(){navigate('general');chooseMcpFolder()}
-function navigate(page){activePage=page;Object.keys(titles).forEach(p=>$('page-'+p).classList.toggle('hide',p!==page));document.querySelectorAll('.nav button').forEach(b=>b.classList.toggle('active',b.dataset.page===page));$('pageEyebrow').textContent=titles[page][0];$('pageTitle').textContent=titles[page][1];if(page==='specialized')renderSpecializedCards();if(page==='general'){if(activeServer)renderServerDetail();else renderGeneralServers()}}
+function navigate(page){activePage=page;Object.keys(titles).forEach(p=>$('page-'+p).classList.toggle('hide',p!==page));document.querySelectorAll('.nav button').forEach(b=>b.classList.toggle('active',b.dataset.page===page));$('pageEyebrow').textContent=titles[page][0];$('pageTitle').textContent=titles[page][1];if(page==='specialized')renderSpecializedCards();if(page==='general'){if(activeServer)renderServerDetail();else renderGeneralServers()}if(page==='memory'){renderMemoryShell();if(!memoryUi.loaded)loadMemoryState().catch(e=>toast(e.message,true))}}
+
+const memoryUi={serverId:'',files:[],activeFile:'',viewFile:'',memories:[],selectedIds:new Set(),clipboardIds:[],clipboardSource:'',editingId:null,loaded:false};
+function renderMemoryShell(){
+ const servers=state.memory_servers||[];
+ if(!servers.some(s=>s.id===memoryUi.serverId))memoryUi.serverId=servers[0]?.id||'';
+ $('memoryServerSelect').innerHTML=servers.map(s=>`<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('');
+ $('memoryServerSelect').value=memoryUi.serverId;$('memoryServerSelect').disabled=servers.length<2;
+ $('memoryUnavailable').classList.toggle('hide',servers.length>0);$('memoryWorkspace').classList.toggle('hide',servers.length===0);
+ $('memoryServerMeta').textContent=servers.length===1?'One Unified MCP memory store':servers.length>1?`${servers.length} Unified MCP memory stores available`:'';
+ if(!servers.length)memoryUi.loaded=false;
+}
+async function loadMemoryState(preferredFile=null){
+ renderMemoryShell();if(!memoryUi.serverId){memoryUi.loaded=false;return}
+ const result=await api('/api/memory/state?server_id='+encodeURIComponent(memoryUi.serverId));
+ memoryUi.files=result.files||[];memoryUi.activeFile=result.activeMemoryFile||'';
+ if(!memoryUi.files.some(f=>f.fileName===memoryUi.viewFile))memoryUi.viewFile=preferredFile&&memoryUi.files.some(f=>f.fileName===preferredFile)?preferredFile:memoryUi.activeFile;
+ if(!memoryUi.viewFile&&memoryUi.files.length)memoryUi.viewFile=memoryUi.files[0].fileName;
+ $('memoryHomePath').textContent=result.memoryFilesDir||'';memoryUi.loaded=true;renderMemoryProfiles();await loadMemoryEntries();
+}
+async function loadMemoryEntries(){
+ if(!memoryUi.viewFile){memoryUi.memories=[];renderMemoryList();return}
+ const url='/api/memory/memories?server_id='+encodeURIComponent(memoryUi.serverId)+'&fileName='+encodeURIComponent(memoryUi.viewFile);
+ const result=await api(url);memoryUi.memories=result.memories||[];memoryUi.selectedIds.clear();
+ if(memoryUi.editingId&&!memoryUi.memories.some(m=>Number(m.id)===Number(memoryUi.editingId)))clearMemoryEditor(false);
+ renderMemoryProfiles();renderMemoryList();renderMemorySelection();
+}
+function renderMemoryProfiles(){
+ $('memoryProfileList').innerHTML=memoryUi.files.map(f=>`<button type="button" class="memory-profile ${f.fileName===memoryUi.viewFile?'selected':''} ${f.fileName===memoryUi.activeFile?'active':''}" data-memory-file="${esc(f.fileName)}"><span>${esc(f.label||f.fileName)}<small>${Number(f.memoryCount)||0} ${(Number(f.memoryCount)||0)===1?'memory':'memories'}</small></span><span class="active-dot" title="${f.fileName===memoryUi.activeFile?'Active for model':'Not active'}"></span></button>`).join('');
+ $('memoryProfileList').querySelectorAll('[data-memory-file]').forEach(button=>button.addEventListener('click',()=>selectMemoryFile(button.dataset.memoryFile)));renderMemoryActive();
+}
+function renderMemoryActive(){
+ const active=memoryUi.files.find(f=>f.fileName===memoryUi.activeFile);
+ $('memoryActiveBanner').innerHTML=`<strong>Active for model:</strong> ${esc(active?.label||memoryUi.activeFile||'None')} <span class="muted">· Selected file: ${esc(memoryUi.files.find(f=>f.fileName===memoryUi.viewFile)?.label||'None')}</span> <button class="btn small" id="memoryUseActiveButton" ${!memoryUi.viewFile||memoryUi.viewFile===memoryUi.activeFile?'disabled':''}>${memoryUi.viewFile===memoryUi.activeFile?'Active for model':'Use this file for model'}</button>`;
+ $('memoryUseActiveButton').onclick=setMemoryActiveFile;
+}
+async function selectMemoryFile(fileName){memoryUi.viewFile=fileName;memoryUi.editingId=null;memoryUi.selectedIds.clear();clearMemoryEditor(false);await loadMemoryEntries()}
+function visibleMemoryEntries(){
+ const query=$('memorySearch').value.trim().toLocaleLowerCase(),category=$('memoryCategoryFilter').value;
+ return memoryUi.memories.filter(m=>{const searchable=`${m.title} ${m.scope} ${m.content} ${m.category}`.toLocaleLowerCase();return (!query||searchable.includes(query))&&(category==='all'||m.category===category)});
+}
+function formatMemoryDate(value){if(!value)return '';const date=new Date(value);return Number.isNaN(date.valueOf())?'':date.toLocaleDateString(undefined,{month:'short',day:'numeric'})}
+function renderMemoryList(){
+ const visible=visibleMemoryEntries();$('memoryCount').textContent=`${visible.length} of ${memoryUi.memories.length} ${memoryUi.memories.length===1?'entry':'entries'}`;
+ $('memoryList').innerHTML=visible.length?visible.map(m=>`<div class="memory-row ${Number(m.id)===Number(memoryUi.editingId)?'selected':''}" data-memory-id="${Number(m.id)}"><input type="checkbox" data-memory-check="${Number(m.id)}" ${memoryUi.selectedIds.has(Number(m.id))?'checked':''} aria-label="Select ${esc(m.title)}"><div class="memory-row-main"><strong>${esc(m.title)}</strong><small><span class="memory-category">${esc(m.category)}</span>${esc(m.scope||'General scope')}</small></div><span class="memory-date">${formatMemoryDate(m.updated_at)}</span></div>`).join(''):'<div class="empty"><h3>'+(memoryUi.memories.length?'No matching memories':'This memory file is empty')+'</h3><p>'+(memoryUi.memories.length?'Try a different search or category.':'Create a memory or copy one from another file.')+'</p></div>';
+ $('memoryList').querySelectorAll('.memory-row').forEach(row=>row.addEventListener('click',event=>{if(event.target.matches('[data-memory-check]'))return;openMemoryEntry(Number(row.dataset.memoryId))}));
+ $('memoryList').querySelectorAll('[data-memory-check]').forEach(box=>box.addEventListener('change',()=>{const id=Number(box.dataset.memoryCheck);if(box.checked)memoryUi.selectedIds.add(id);else memoryUi.selectedIds.delete(id);renderMemorySelection()}));renderMemorySelection();
+}
+function renderMemorySelection(){
+ $('memorySelectedCount').textContent=`${memoryUi.selectedIds.size} selected`;$('memoryCopyButton').disabled=memoryUi.selectedIds.size===0;
+ const boxes=[...$('memoryList').querySelectorAll('[data-memory-check]')];$('memorySelectAll').checked=boxes.length>0&&boxes.every(b=>b.checked);$('memorySelectAll').indeterminate=boxes.some(b=>b.checked)&&!boxes.every(b=>b.checked);
+ $('memoryPasteBar').classList.toggle('hide',memoryUi.clipboardIds.length===0);$('memoryClipboardLabel').textContent=`${memoryUi.clipboardIds.length} copied from ${memoryUi.clipboardSource||''}`;
+ $('memoryPasteButton').disabled=!memoryUi.viewFile||memoryUi.viewFile===memoryUi.clipboardSource;$('memoryPasteButton').textContent=memoryUi.viewFile===memoryUi.clipboardSource?'Choose another file':'Paste here';
+}
+function openMemoryEntry(id){
+ const m=memoryUi.memories.find(x=>Number(x.id)===Number(id));if(!m)return;memoryUi.editingId=Number(id);
+ $('memoryTitle').value=m.title;$('memoryCategory').value=m.category;$('memoryScope').value=m.scope||'';$('memoryContent').value=m.content;
+ $('memoryEditorHeading').textContent='Edit memory';$('memoryEditorSubheading').textContent=`Memory #${id} · Updated ${new Date(m.updated_at).toLocaleString()}`;
+ $('memoryEditState').textContent='EDITING';$('memoryEditState').className='status warn';$('memoryDeleteButton').disabled=false;$('memorySaveButton').textContent='Save changes';updateMemoryContentLength();renderMemoryList();
+}
+function clearMemoryEditor(render=true){
+ memoryUi.editingId=null;$('memoryTitle').value='';$('memoryCategory').value='general';$('memoryScope').value='';$('memoryContent').value='';
+ $('memoryEditorHeading').textContent='New memory';$('memoryEditorSubheading').textContent='Create an entry in the selected memory file.';
+ $('memoryEditState').textContent='NEW';$('memoryEditState').className='status';$('memoryDeleteButton').disabled=true;$('memorySaveButton').textContent='Save memory';updateMemoryContentLength();if(render)renderMemoryList();
+}
+function updateMemoryContentLength(){$('memoryContentLength').textContent=`${$('memoryContent').value.length.toLocaleString()} / 6,000`}
+async function setMemoryActiveFile(){
+ if(!memoryUi.viewFile)return;
+ try{await api('/api/memory/active',{method:'POST',body:JSON.stringify({server_id:memoryUi.serverId,fileName:memoryUi.viewFile})});await loadMemoryState(memoryUi.viewFile);toast('Memory file is now active for the model.')}catch(e){toast(e.message,true)}
+}
+async function createMemoryFile(){
+ const label=$('memoryNewFileName').value.trim();if(!label){toast('Enter a name for the memory file.',true);return}
+ try{const result=await api('/api/memory/files',{method:'POST',body:JSON.stringify({server_id:memoryUi.serverId,label})});$('memoryNewFileName').value='';memoryUi.viewFile=result.fileName;clearMemoryEditor(false);await loadMemoryState(result.fileName);toast('Memory file created. It is not active for the model until selected.')}catch(e){toast(e.message,true)}
+}
+async function saveMemoryEntry(){
+ if(!memoryUi.viewFile){toast('Select a memory file first.',true);return}
+ const payload={server_id:memoryUi.serverId,fileName:memoryUi.viewFile,id:memoryUi.editingId,title:$('memoryTitle').value,category:$('memoryCategory').value,scope:$('memoryScope').value,content:$('memoryContent').value};
+ try{const result=await api('/api/memory/memories',{method:'POST',body:JSON.stringify(payload)});await loadMemoryState(memoryUi.viewFile);openMemoryEntry(Number(result.id));toast(result.saved==='created'?'Memory created.':'Memory updated.')}catch(e){toast(e.message,true)}
+}
+async function deleteMemoryEntry(){
+ if(!memoryUi.editingId)return;if(!confirm(`Delete "${$('memoryTitle').value}" from ${memoryUi.viewFile}? This cannot be undone.`))return;
+ try{await api('/api/memory/memories/delete',{method:'POST',body:JSON.stringify({server_id:memoryUi.serverId,fileName:memoryUi.viewFile,id:memoryUi.editingId})});clearMemoryEditor(false);await loadMemoryState(memoryUi.viewFile);toast('Memory deleted.')}catch(e){toast(e.message,true)}
+}
+function copySelectedMemories(){
+ if(!memoryUi.selectedIds.size)return;memoryUi.clipboardIds=[...memoryUi.selectedIds];memoryUi.clipboardSource=memoryUi.viewFile;renderMemorySelection();toast(`${memoryUi.clipboardIds.length} memories copied. Select another file and paste.`);
+}
+async function pasteCopiedMemories(){
+ if(!memoryUi.clipboardIds.length||!memoryUi.viewFile||memoryUi.viewFile===memoryUi.clipboardSource)return;
+ try{const result=await api('/api/memory/copy',{method:'POST',body:JSON.stringify({server_id:memoryUi.serverId,sourceFileName:memoryUi.clipboardSource,targetFileName:memoryUi.viewFile,ids:memoryUi.clipboardIds})});await loadMemoryState(memoryUi.viewFile);toast(`Copied ${result.copied}; skipped ${result.skipped} existing entries.`)}catch(e){toast(e.message,true)}
+}
+function wireMemoryUi(){
+ $('memoryServerSelect').addEventListener('change',()=>{memoryUi.serverId=$('memoryServerSelect').value;memoryUi.loaded=false;memoryUi.viewFile='';memoryUi.files=[];memoryUi.memories=[];memoryUi.clipboardIds=[];memoryUi.editingId=null;loadMemoryState().catch(e=>toast(e.message,true))});
+ $('memoryRefreshButton').addEventListener('click',()=>loadMemoryState(memoryUi.viewFile).then(()=>toast('Memory list refreshed.')).catch(e=>toast(e.message,true)));
+ $('memoryCreateFileButton').addEventListener('click',createMemoryFile);
+ $('memoryNewFileName').addEventListener('keydown',event=>{if(event.key==='Enter'){event.preventDefault();createMemoryFile()}});
+ $('memorySearch').addEventListener('input',renderMemoryList);$('memoryCategoryFilter').addEventListener('change',renderMemoryList);
+ $('memorySelectAll').addEventListener('change',()=>{$('memoryList').querySelectorAll('[data-memory-check]').forEach(box=>{box.checked=$('memorySelectAll').checked;const id=Number(box.dataset.memoryCheck);if(box.checked)memoryUi.selectedIds.add(id);else memoryUi.selectedIds.delete(id)});renderMemorySelection()});
+ $('memoryCopyButton').addEventListener('click',copySelectedMemories);$('memoryPasteButton').addEventListener('click',pasteCopiedMemories);
+ $('memorySaveButton').addEventListener('click',saveMemoryEntry);$('memoryDeleteButton').addEventListener('click',deleteMemoryEntry);
+ $('memoryClearButton').addEventListener('click',()=>clearMemoryEditor());$('memoryContent').addEventListener('input',updateMemoryContentLength);
+}
+
 function serverStatus(s){return s.enabled===false?'<span class="status warn">Paused</span>':s.registered?'<span class="status good">Connected</span>':'<span class="status warn">Not connected</span>'}
 function serverCard(s){const count=s.tools?.length||s.last_test_tool_count||0;return `<article class="server-card"><div class="card-head"><div class="icon">${s.transport==='http'?'↗':'⌘'}</div><div class="card-title"><strong>${esc(s.name)}</strong><small>${s.transport==='http'?'Remote MCP':'Local MCP'}</small></div>${serverStatus(s)}</div><div class="meta"><span>${count?count+' tools found':'Tools not checked yet'}</span>${s.disabled_tools?.length?`<span>· ${s.disabled_tools.length} hidden</span>`:''}</div><div class="card-actions"><button class="btn primary small" onclick="openServer('${esc(s.id)}')">Manage</button></div></article>`}
 function renderGeneralServers(){const servers=state.servers||[];$('generalServers').innerHTML=servers.length?servers.map(serverCard).join(''):'<div class="empty" style="grid-column:1/-1"><h3>No MCPs added yet</h3><p>Choose the folder containing an MCP server, or add a remote server.</p><button class="btn primary" onclick="chooseMcpFolder()">Choose MCP folder</button></div>'}
 function render(){const servers=state.servers||[],integrations=state.integrations||[],lm=state.lmstudio||{};$('statServers').textContent=servers.length;$('statRegistered').textContent=servers.filter(s=>s.registered).length;$('statSpecialized').textContent=integrations.length;$('recentServers').innerHTML=servers.length?servers.slice(0,4).map(serverCard).join(''):'<div class="empty" style="grid-column:1/-1"><h3>No MCPs added yet</h3><p>Add a server to give your model access to tools.</p><button class="btn primary" onclick="goGeneralAdd()">Add an MCP</button></div>';
 const found=!!lm.app_installed;$('lmPill').textContent='LM Studio · '+(found?(lm.app_running?'Running':'Found'):'Not connected');$('sideLmStatus').textContent=found?(lm.app_running?'LM Studio running':'LM Studio found'):'LM Studio not connected';$('sideVersion').textContent='MCP Manager v'+(state.app?.version||'');$('lmStatusBadge').className='status '+(found?'good':'warn');$('lmStatusBadge').textContent=found?(lm.app_running?'Running':'Found'):'Not connected';$('lmStatusText').textContent=found?(lm.app_running?'LM Studio is running. Your MCP settings are ready.':'LM Studio is installed. Open it to use your tools.'):'Connect LM Studio so MCP Manager can add tools to it.';$('lmMeta').textContent=found?(lm.server_count||0)+' MCP server(s) in its configuration':'';
-$('lmActions').innerHTML=found?(!lm.app_running?'<button class="btn small" onclick="openLmStudio()">Open LM Studio</button>':'<span class="muted">LM Studio is ready.</span>'):'<button class="btn primary" onclick="connectLmStudio()">Connect LM Studio</button>';$('lmConnectHint').classList.toggle('hide',found);renderGeneralServers();renderSpecializedCards();if(activeServer&&activePage==='general')renderServerDetail()}
+$('lmActions').innerHTML=found?(!lm.app_running?'<button class="btn small" onclick="openLmStudio()">Open LM Studio</button>':'<span class="muted">LM Studio is ready.</span>'):'<button class="btn primary" onclick="connectLmStudio()">Connect LM Studio</button>';$('lmConnectHint').classList.toggle('hide',found);renderGeneralServers();renderSpecializedCards();if(activePage==='memory')renderMemoryShell();if(activeServer&&activePage==='general')renderServerDetail()}
 async function refresh(){try{state=await api('/api/state');render()}catch(e){toast(e.message,true)}}
 async function connectLmStudio(){try{const r=await api('/api/lmstudio/connect',{method:'POST',body:'{}'});if(!r.cancelled){await refresh();toast('LM Studio connected.')}}catch(e){toast(e.message,true)}}
 async function openLmStudio(){try{await api('/api/lmstudio/open',{method:'POST',body:'{}'});toast('LM Studio opened.')}catch(e){toast(e.message,true)}}
@@ -1604,7 +1856,7 @@ async function saveSpecializedSettings(id,serverId){if(!serverId){toast('Choose 
 async function installExtension(event){const file=event.target.files[0];if(!file)return;try{const bytes=new Uint8Array(await file.arrayBuffer());let binary='';for(let i=0;i<bytes.length;i+=0x8000)binary+=String.fromCharCode(...bytes.subarray(i,i+0x8000));const r=await api('/api/specialized/install',{method:'POST',body:JSON.stringify({archive:btoa(binary)})});await refresh();toast('Added '+r.name+'.')}catch(e){toast(e.message,true)}event.target.value=''}
 async function removeIntegration(id){if(!confirm('Remove this specialized integration? Its MCP server will remain in General Integrations.'))return;try{await api('/api/specialized/'+encodeURIComponent(id),{method:'DELETE'});activeIntegration=null;await refresh();$('specializedDetail').classList.add('hide');toast('Integration removed.')}catch(e){toast(e.message,true)}}
 function closeSpecialized(){activeIntegration=null;activeIntegrationServer='';$('specializedDetail').classList.add('hide')}
-refresh();setInterval(refresh,15000);
+wireMemoryUi();refresh();setInterval(refresh,15000);
 </script></body></html>'''
 
 class Handler(BaseHTTPRequestHandler):
@@ -1665,7 +1917,19 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, HTML.encode("utf-8"), "text/html; charset=utf-8")
             elif path == "/api/state":
                 self._json(200, public_state())
+
+            if path == "/api/memory/state":
+                server_id = parse_qs(urlparse(self.path).query).get("server_id", [""])[0]
+                self._json(200, run_unified_memory(server_id, "state"))
+            elif path == "/api/memory/memories":
+                query = parse_qs(urlparse(self.path).query)
+                server_id = query.get("server_id", [""])[0]
+                file_name = query.get("fileName", [""])[0]
+                if not file_name:
+                    raise ValueError("Select a memory file first.")
+                self._json(200, run_unified_memory(server_id, "memories", {"fileName": file_name}))
             elif path == "/api/logs":
+
                 with LOG_LOCK:
                     self._json(200, {"logs": list(LOGS)})
             elif path == "/api/export":
@@ -1703,6 +1967,22 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         try:
             payload = self._body()
+
+            if path == "/api/memory/active":
+                self._json(200, run_unified_memory(str(payload.get("server_id", "")), "active", payload))
+                return
+            if path == "/api/memory/files":
+                self._json(201, run_unified_memory(str(payload.get("server_id", "")), "create_file", payload))
+                return
+            if path == "/api/memory/memories":
+                self._json(200, run_unified_memory(str(payload.get("server_id", "")), "save", payload))
+                return
+            if path == "/api/memory/memories/delete":
+                self._json(200, run_unified_memory(str(payload.get("server_id", "")), "delete", payload))
+                return
+            if path == "/api/memory/copy":
+                self._json(200, run_unified_memory(str(payload.get("server_id", "")), "copy", payload))
+                return
             if path == "/api/lmstudio/connect":
                 selected = choose_lmstudio_folder()
                 if not selected:
