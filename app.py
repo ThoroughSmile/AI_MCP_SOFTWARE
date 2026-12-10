@@ -1032,7 +1032,8 @@ def inspect_mcp_folder(folder_value: str) -> dict[str, Any]:
         name = str(package.get("name") or folder.name)
         scripts = package.get("scripts", {}) if isinstance(package.get("scripts", {}), dict) else {}
         start_script = scripts.get("start") or scripts.get("mcp")
-        main_file = str(package.get("main") or "")        if start_script:
+        main_file = str(package.get("main") or "")
+        if start_script:
             command, args = "npm", ["run", "start"] if scripts.get("start") else ["run", "mcp"]
             deps_missing = not (folder / "node_modules").is_dir() and bool(package.get("dependencies"))
             return {
