@@ -163,7 +163,7 @@ def load_config() -> dict[str, Any]:
                         package = json.loads(package_path.read_text(encoding="utf-8")) if package_path.is_file() else {}
                         scripts = package.get("scripts", {}) if isinstance(package, dict) else {}
                         script = scripts.get(str(args[1]), "") if isinstance(scripts, dict) else ""
-                        direct_node = re.fullmatch(r"""\\s*node(?:\\.exe)?\\s+(['"]?)([^'"\\s]+)\\1\\s*""", script.strip(), re.IGNORECASE) if isinstance(script, str) else None
+                        direct_node = re.fullmatch(r"""\s*node(?:\.exe)?\s+(['"]?)([^'"\s]+)\1\s*""", script.strip(), re.IGNORECASE) if isinstance(script, str) else None
                         if direct_node and (project_dir / direct_node.group(2)).is_file():
                             server["command"] = "node"
                             server["args"] = [direct_node.group(2)]
