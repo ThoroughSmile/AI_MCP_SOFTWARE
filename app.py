@@ -1409,8 +1409,7 @@ def unified_workspace_location(server: dict[str, Any]) -> tuple[Path, Path, dict
     if working_dir:
         candidates.append(working_dir)
     launch_values = [str(x) for x in (server.get("args", []) or [])]
-    launch_values.append(str(server.get("command", ""))
-    )
+    launch_values.append(str(server.get("command", "")))
     for value in launch_values:
         if Path(value).name.casefold() != "server.mjs":
             continue
@@ -1768,7 +1767,7 @@ HTML = r'''<!doctype html>
 <div class="grid stats"><div class="stat"><label>MCP servers</label><strong id="statServers">0</strong></div><div class="stat"><label>Connected to LM Studio</label><strong id="statRegistered">0</strong></div><div class="stat"><label>Specialized integrations</label><strong id="statSpecialized">0</strong></div></div>
 <div class="panel" id="lmPanel"><div class="row"><div><h2>LM Studio</h2><p id="lmStatusText">Checking for LM Studio…</p></div><span class="spacer"></span><span class="status" id="lmStatusBadge">Checking</span></div><div class="meta" id="lmMeta"></div><div class="row" id="lmActions"></div><div id="lmConnectHint" class="notice hide">Select the folder that contains the LM Studio application.</div></div>
 <div class="section-head"><div><h2>Your MCP servers</h2><p>Open a server to manage its tools.</p></div><button class="btn small" onclick="navigate('general')">View all</button></div><div id="recentServers" class="grid server-grid"></div></section>
-<section id="page-general" class="hide"><div id="generalList"><div class="panel"><div class="row"><div><h2>General Integrations</h2><p>Add an MCP folder or connect a remote server.</p></div><span class="spacer"></span><button class="btn primary" onclick="chooseMcpFolder()">＋ Add MCP folder</button><button class="btn" onclick="openNpmPackageModal()">Add npm package</button><button class="btn" onclick="openRemoteModal()">Add remote MCP</button></div><div class="row" style="margin-top:12px"><button class="btn small" onclick="importFromLM()">Import existing LM Studio MCPs</button></div></div><div id="generalServers" class="grid server-grid"></div></div><div id="serverDetail" class="hide"></div></section>
+<section id="page-general" class="hide"><div id="generalList"><div class="panel"><div class="row"><div><h2>General Integrations</h2><p>Add an MCP folder or connect a remote server.</p></div><span class="spacer"></span><button class="btn primary" onclick="chooseMcpFolder()">＋ Add MCP folder</button><button class="btn" onclick="openNpmPackageModal()">Add npm package</button><button class="btn" onclick="openFilesystemMcpSetup()">Install Filesystem MCP</button><button class="btn" onclick="openRemoteModal()">Add remote MCP</button></div><div class="row" style="margin-top:12px"><button class="btn small" onclick="importFromLM()">Import existing LM Studio MCPs</button></div></div><div id="generalServers" class="grid server-grid"></div></div><div id="serverDetail" class="hide"></div></section>
 
 <section id="page-memory" class="hide">
   <div class="panel">
@@ -1810,7 +1809,7 @@ HTML = r'''<!doctype html>
 <section id="page-specialized" class="hide"><div class="panel"><div class="row"><div><h2>Specialized Integrations</h2><p>Add-on dashboards for MCPs that need extra settings or custom controls.</p></div><span class="spacer"></span><button class="btn primary" onclick="openExtensionChooser()">＋ Install integration</button><input id="extensionFile" type="file" accept=".zip,application/zip" class="hide" onchange="installExtension(event)"></div><p class="muted" style="font-size:12px;margin-top:10px">Select a ZIP package for a specialized integration. To add an MCP server folder, use General Integrations instead.</p></div><div id="specializedCards" class="grid integration-grid"></div><div id="specializedDetail" class="hide"></div></section>
 </main></div>
 <div class="modal-backdrop" id="folderPreviewModal"><div class="modal"><div class="modal-head"><h2 id="folderPreviewTitle">MCP found</h2><button class="close" onclick="closeFolderPreview()">×</button></div><div id="folderPreviewBody"></div><div class="modal-foot"><button class="btn" onclick="closeFolderPreview()">Cancel</button><button class="btn primary" id="addFolderButton" onclick="addSelectedFolder()">Add to LM Studio</button></div></div></div>
-<div class="modal-backdrop" id="npmPackageModal"><div class="modal"><div class="modal-head"><h2>Add MCP from npm</h2><button class="close" onclick="$('npmPackageModal').classList.remove('open')">×</button></div><div class="field"><label>Name in MCP Manager</label><input id="npmMcpName" placeholder="Filesystem MCP"></div><div class="field"><label>npm package</label><input id="npmMcpPackage" placeholder="@modelcontextprotocol/server-filesystem"></div><div class="field"><label>Package arguments (optional, one per line)</label><textarea id="npmMcpArgs" rows="3" placeholder="D:\\AI\\model_playground"></textarea><small>Each line is passed as one argument. The package runs with your Windows account permissions.</small></div><div class="notice warn">Only install packages from publishers you trust. npx downloads the package the first time the MCP starts. Check the package's Node.js requirements before connecting it.</div><div class="modal-foot"><button class="btn" onclick="$('npmPackageModal').classList.remove('open')">Cancel</button><button class="btn primary" onclick="addNpmPackageMcp()">Add package</button></div></div></div>
+<div class="modal-backdrop" id="npmPackageModal"><div class="modal"><div class="modal-head"><h2>Add MCP from npm</h2><button class="close" onclick="$('npmPackageModal').classList.remove('open')">×</button></div><div class="field"><label>Name in MCP Manager</label><input id="npmMcpName" placeholder="Filesystem MCP"></div><div class="field"><label>npm package</label><input id="npmMcpPackage" placeholder="@modelcontextprotocol/server-filesystem"></div><div class="field"><div class="row" style="justify-content:space-between"><label>Package arguments (optional, one per line)</label><button class="btn small" type="button" onclick="pickNpmArgumentFolder()">Browse folder</button></div><textarea id="npmMcpArgs" rows="3" placeholder="D:\\AI\\model_playground"></textarea><small>Each line is passed as one argument. The package runs with your Windows account permissions.</small></div><div class="notice warn">Only install packages from publishers you trust. npx downloads the package the first time the MCP starts. The official Filesystem MCP currently requires Node.js 24 or later.</div><div class="modal-foot"><button class="btn" onclick="$('npmPackageModal').classList.remove('open')">Cancel</button><button class="btn primary" onclick="addNpmPackageMcp()">Add package</button></div></div></div>
 <div class="modal-backdrop" id="remoteModal"><div class="modal"><div class="modal-head"><h2>Add remote MCP</h2><button class="close" onclick="$('remoteModal').classList.remove('open')">×</button></div><div class="field"><label>Name</label><input id="remoteName" placeholder="Example MCP"></div><div class="field"><label>Server address</label><input id="remoteUrl" type="url" placeholder="https://example.com/mcp"></div><details><summary>Sign-in token (optional)</summary><div class="field"><label>Access token</label><input id="remoteToken" type="password" placeholder="Paste token"></div></details><div class="modal-foot"><button class="btn" onclick="$('remoteModal').classList.remove('open')">Cancel</button><button class="btn primary" onclick="addRemoteMcp()">Connect</button></div></div></div>
 
 <div class="toast" id="toast"></div>
@@ -1944,6 +1943,25 @@ async function addSelectedFolder(){if(!pendingFolder)return;const b=$('addFolder
 function openNpmPackageModal(){
  $('npmMcpName').value='';$('npmMcpPackage').value='';$('npmMcpArgs').value='';
  $('npmPackageModal').classList.add('open')
+}
+async function openFilesystemMcpSetup(){
+ try{
+  const picked=await api('/api/pick-workspace-folder',{method:'POST',body:JSON.stringify({title:'Choose the folder the Filesystem MCP can access'})});
+  if(picked.cancelled)return;
+  $('npmMcpName').value='Filesystem';
+  $('npmMcpPackage').value='@modelcontextprotocol/server-filesystem';
+  $('npmMcpArgs').value=picked.folder;
+  $('npmPackageModal').classList.add('open');
+ }catch(e){toast(e.message,true)}
+}
+async function pickNpmArgumentFolder(){
+ try{
+  const picked=await api('/api/pick-workspace-folder',{method:'POST',body:JSON.stringify({title:'Choose a folder to pass to this MCP'})});
+  if(!picked.cancelled){
+   const current=$('npmMcpArgs').value.trim();
+   $('npmMcpArgs').value=current?current+'\n'+picked.folder:picked.folder;
+  }
+ }catch(e){toast(e.message,true)}
 }
 async function addNpmPackageMcp(){
  const name=$('npmMcpName').value.trim(),pkg=$('npmMcpPackage').value.trim();
@@ -2204,7 +2222,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, {"opened": True})
                 return
             if path == "/api/pick-workspace-folder":
-                selected = choose_mcp_folder("Choose the folder the model is allowed to access")
+                title = str(payload.get("title") or "Choose the folder the model is allowed to access").strip()[:160]
+                selected = choose_mcp_folder(title or "Choose a folder")
                 if not selected:
                     self._json(200, {"cancelled": True})
                     return
