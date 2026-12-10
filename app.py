@@ -1371,11 +1371,11 @@ def read_unified_workspace_settings(server: dict[str, Any]) -> dict[str, Any] | 
 
     access_value = settings.get("accessMode")
     permission_value = settings.get("permissionMode")
-    access_mode = str("restricted" if access_value is None else access_value).strip().lower()
-    permission_mode = str("safe" if permission_value is None else permission_value).strip().lower()
-    if access_mode not in {"restricted", "unrestricted"}:
+    access_mode = "restricted" if access_value is None else access_value
+    permission_mode = "safe" if permission_value is None else permission_value
+    if not isinstance(access_mode, str) or access_mode not in {"restricted", "unrestricted"}:
         raise ValueError("Unified MCP has an invalid accessMode setting.")
-    if permission_mode not in {"safe", "operator"}:
+    if not isinstance(permission_mode, str) or permission_mode not in {"safe", "operator"}:
         raise ValueError("Unified MCP has an invalid permissionMode setting.")
 
     settings.setdefault("schemaVersion", 2)
