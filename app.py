@@ -1132,13 +1132,25 @@ def inspect_mcp_folder(folder_value: str) -> dict[str, Any]:
             raise ValueError("The package.json file does not contain a valid project description.")
         name = str(package.get("name") or folder.name)
         scripts = package.get("scripts", {}) if isinstance(package.get("scripts", {}), dict) else {}
-        start_script = scripts.get("start") or scripts.get("mcp")
+        start_script_name = "start" if scripts.get("start") else "mcp" if scripts.get("mcp") else ""
+        start_script = scripts.get(start_script_name, "") if start_script_name else ""
         main_file = str(package.get("main") or "")
-        if start_script:
-            command, args = "npm", ["run", "start"] if scripts.get("start") else ["run", "mcp"]
-            deps_missing = not (folder / "node_modules").is_dir() and bool(package.get("dependencies"))
+        if isinstance(start_script, str) and start_script.strip():
+            deps_missing = not (folder / "node_modules").is_dir() and bool(package.get("dependencies") or package.get("devDependencies"))
+            # Launch a simple "node <file>" npm script directly. This avoids the
+            # npm.cmd shell-wrapper layer on Windows for common local MCPs.
+            direct_node = re.fullmatch(r"""\s*node(?:\.exe)?\s+(['"]?)([^'"\s]+)\1\s*""", start_script.strip(), re.IGNORECASE)
+            if direct_node and (folder / direct_node.group(2)).is_file():
+                entry_file = direct_node.group(2)
+                return {
+                    "folder": str(folder), "name": name, "transport": "stdio", "command": "node",
+                    "args": [entry_file], "env": {}, "cwd": str(folder), "kind": "Node.js MCP",
+                    "launch_label": f"node {entry_file}", "detected": True,
+                    "setup_hint": "This MCP may need its Node.js packages installed." if deps_missing else "",
+                }
+            args = ["run", start_script_name]
             return {
-                "folder": str(folder), "name": name, "transport": "stdio", "command": command,
+                "folder": str(folder), "name": name, "transport": "stdio", "command": "npm",
                 "args": args, "env": {}, "cwd": str(folder), "kind": "Node.js MCP",
                 "launch_label": "npm " + " ".join(args), "detected": True,
                 "setup_hint": "This MCP may need its Node.js packages installed." if deps_missing else "",
@@ -1183,11 +1195,11 @@ def inspect_mcp_folder(folder_value: str) -> dict[str, Any]:
 
 def _run_setup_command(command: list[str], folder: Path, label: str) -> None:
     try:
-        result = subprocess.run(command, cwd=str(folder), capture_output=True, text=True, timeout=600)
+        result = subprocess.run(build_process_args(command), cwd=str(folder), capture_output=True, text=True, timeout=600)
     except FileNotFoundError as exc:
         raise RuntimeError(f"{label} is required to prepare this MCP. Install it, then try again.") from exc
     except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"Setting up this MCP took too long. The folder has been left in place; you can try again.") from exc
+        raise RuntimeError("Setting up this MCP took too long. The folder has been left in place; you can try again.") from exc
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "").strip()
         raise RuntimeError(f"Could not finish setting up this MCP. {detail[-700:]}")
