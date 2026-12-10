@@ -1,4 +1,4 @@
-# MCP Manager 0.4.0
+# MCP Manager 0.4.1
 
 A local-first interface for configuring MCP servers and managing the tools exposed to LM Studio.
 
