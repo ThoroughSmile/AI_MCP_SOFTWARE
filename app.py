@@ -1918,7 +1918,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/state":
                 self._json(200, public_state())
 
-            if path == "/api/memory/state":
+            elif path == "/api/memory/state":
                 server_id = parse_qs(urlparse(self.path).query).get("server_id", [""])[0]
                 self._json(200, run_unified_memory(server_id, "state"))
             elif path == "/api/memory/memories":
