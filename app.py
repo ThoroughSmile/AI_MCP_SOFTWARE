@@ -37,7 +37,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from urllib.request import Request, urlopen
 
 APP_NAME = "MCP Manager"
-APP_VERSION = "0.3.5"
+APP_VERSION = "0.4.0"
 MCP_PROTOCOL_VERSION = "2025-11-25"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("MCP_MANAGER_PORT", "8766"))
@@ -362,6 +362,7 @@ def validate_server(payload: dict[str, Any], existing: dict[str, Any] | None = N
         "last_applied_fingerprint": (existing or {}).get("last_applied_fingerprint", ""),
         "tools": (existing or {}).get("tools", []),
         "disabled_tools": (existing or {}).get("disabled_tools", []),
+        "manager_proxy": bool((existing or {}).get("manager_proxy", False)),
     }
     if transport == "stdio":
         command = str(payload.get("command", "")).strip()[:500]
@@ -396,9 +397,8 @@ def server_to_lmstudio(server: dict[str, Any]) -> dict[str, Any]:
         entry: dict[str, Any] = {"url": server["url"]}
         if server.get("headers"):
             entry["headers"] = server["headers"]
-    elif server.get("disabled_tools"):
-        # LM Studio's persistent mcp.json format has no documented per-tool
-        # allowlist. The bundled stdio proxy filters tools/list and tools/call.
+    elif server.get("disabled_tools") or server.get("manager_proxy"):
+        # Use the local proxy for tool filtering and Windows .cmd launch compatibility.
         entry = {
             "command": sys.executable,
             "args": [str(Path(__file__).resolve()), "--mcp-proxy", str(server["id"])],
@@ -1045,9 +1045,10 @@ def install_extension_zip(encoded: str) -> dict[str, Any]:
 
 
 
-def choose_mcp_folder() -> str:
-    # Open a native folder picker on the computer running MCP Manager.
+def choose_mcp_folder(title: str = "Choose the folder containing your MCP") -> str:
+    # Reuse one native folder picker for MCP installation and workspace selection.
     picker_script = r'''
+import sys
 import tkinter as tk
 from tkinter import filedialog
 root = tk.Tk()
@@ -1056,14 +1057,14 @@ try:
     root.attributes("-topmost", True)
 except Exception:
     pass
-folder = filedialog.askdirectory(title="Choose the folder containing your MCP")
+folder = filedialog.askdirectory(title=sys.argv[1])
 print(folder or "")
 root.destroy()
 '''
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     try:
         result = subprocess.run(
-            [sys.executable, "-c", picker_script],
+            [sys.executable, "-c", picker_script, title],
             capture_output=True, text=True, timeout=180, creationflags=flags,
         )
     except subprocess.TimeoutExpired as exc:
@@ -1339,33 +1340,99 @@ def add_folder_mcp(folder_value: str, entry_value: str = "") -> dict[str, Any]:
     }
 
 
+def add_npm_package_mcp(payload: dict[str, Any]) -> dict[str, Any]:
+    """Register an npm-hosted MCP through npx without a manual JSON entry."""
+    package_spec = str(payload.get("package", "")).strip()
+    package_pattern = r"(?:@[A-Za-z0-9._-]+/)?[A-Za-z0-9._-]+(?:@[A-Za-z0-9._-]+)?"
+    if not package_spec or not re.fullmatch(package_pattern, package_spec) or ".." in package_spec:
+        raise ValueError("Enter a valid npm package name, optionally followed by @version.")
+    raw_args = payload.get("args", [])
+    if isinstance(raw_args, str):
+        raw_args = raw_args.splitlines()
+    if not isinstance(raw_args, list) or len(raw_args) > 64:
+        raise ValueError("Optional package arguments must be a list of at most 64 entries.")
+    package_args = []
+    for value in raw_args:
+        argument = str(value)
+        if "\x00" in argument or len(argument) > 1000:
+            raise ValueError("A package argument is invalid or too long.")
+        if argument:
+            package_args.append(argument)
+    default_name = package_spec.split("/")[-1].split("@")[0].replace("-", " ").title()
+    name = str(payload.get("name") or default_name).strip()[:100]
+    if not name:
+        raise ValueError("Give this MCP server a name.")
+    npx = shutil.which("npx") or shutil.which("npx.cmd") or "npx"
+    record = validate_server({
+        "name": name, "transport": "stdio", "command": npx,
+        "args": ["--yes", package_spec, *package_args], "env": {}, "cwd": "",
+    })
+    record["manager_proxy"] = True
+    config = load_config()
+    if any(str(item.get("name", "")).casefold() == name.casefold() for item in config["servers"]):
+        record["id"] = f"{record['id']}-{uuid.uuid4().hex[:4]}"
+        record["lmstudio_key"] = record["id"]
+    config["servers"].append(record)
+    save_config(config)
+    registered = False
+    registration_message = ""
+    try:
+        apply_server_to_lmstudio(record["id"])
+        registered = True
+    except Exception as exc:
+        registration_message = str(exc)
+        log("WARNING", f"npm MCP '{name}' was saved but not linked to LM Studio: {exc}")
+    log("INFO", f"Added npm MCP '{name}' using package {package_spec}.")
+    safe_record = {key: value for key, value in record.items() if key not in {"env", "headers", "lmstudio_extra"}}
+    return {
+        "server": safe_record, "registered": registered,
+        "message": "Added to LM Studio. npx downloads the package when the MCP starts." if registered else "Added to MCP Manager. LM Studio connection needs attention.",
+        "registration_message": registration_message,
+    }
+
+
 UNIFIED_MCP_PACKAGE_NAME = "unified-local-ai-mcp"
 
 
 def unified_workspace_location(server: dict[str, Any]) -> tuple[Path, Path, dict[str, str]] | None:
-    """Return the project and settings paths only for the known Unified MCP package."""
+    """Find Unified MCP from cwd or its actual server.mjs launch argument."""
     if server.get("transport") != "stdio":
         return None
-    cwd_value = str(server.get("cwd", "")).strip()
-    if not cwd_value:
-        return None
-    project_dir = Path(cwd_value).expanduser()
-    if not project_dir.is_absolute():
-        project_dir = Path.cwd() / project_dir
-    project_dir = Path(os.path.abspath(project_dir))
-    if not project_dir.is_dir():
-        return None
-    try:
-        package = json.loads((project_dir / "package.json").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(package, dict) or package.get("name") != UNIFIED_MCP_PACKAGE_NAME:
-        return None
-    if not (project_dir / "server.mjs").is_file():
-        return None
-
     raw_env = server.get("env", {})
     env = {str(key): str(value) for key, value in raw_env.items()} if isinstance(raw_env, dict) else {}
+    cwd_value = str(server.get("cwd", "")).strip()
+    working_dir = Path(cwd_value).expanduser() if cwd_value else None
+    if working_dir and not working_dir.is_absolute():
+        working_dir = Path.cwd() / working_dir
+
+    candidates: list[Path] = []
+    if working_dir:
+        candidates.append(working_dir)
+    launch_values = [str(x) for x in (server.get("args", []) or [])]
+    launch_values.append(str(server.get("command", ""))
+    )
+    for value in launch_values:
+        if Path(value).name.casefold() != "server.mjs":
+            continue
+        script_path = Path(value).expanduser()
+        if not script_path.is_absolute():
+            script_path = (working_dir or Path.cwd()) / script_path
+        candidates.append(script_path.parent)
+
+    project_dir = None
+    for candidate in candidates:
+        try:
+            possible = candidate.resolve()
+            if not possible.is_dir():
+                continue
+            package = json.loads((possible / "package.json").read_text(encoding="utf-8"))
+            if isinstance(package, dict) and package.get("name") == UNIFIED_MCP_PACKAGE_NAME and (possible / "server.mjs").is_file():
+                project_dir = possible
+                break
+        except (OSError, json.JSONDecodeError):
+            continue
+    if project_dir is None:
+        return None
 
     def resolve_from_project(value: str) -> Path:
         candidate = Path(value).expanduser()
@@ -1451,6 +1518,7 @@ def read_unified_workspace_settings(server: dict[str, Any]) -> dict[str, Any] | 
     else:
         settings["allowedRoot"] = None
 
+    workspace_root_display = allowed_root_display or str(fallback_root.resolve() if fallback_root.exists() else fallback_root)
     return {
         "settings_path": settings_path,
         "settings": settings,
@@ -1458,13 +1526,17 @@ def read_unified_workspace_settings(server: dict[str, Any]) -> dict[str, Any] | 
         "permission_mode": permission_mode,
         "access_mode": access_mode,
         "allowed_root": allowed_root_display,
+        "workspace_root": workspace_root_display,
     }
 
 
 def unified_workspace_controls(server: dict[str, Any]) -> dict[str, Any] | None:
-    """Build safe, display-only dashboard state for a Unified MCP server."""
-    if not unified_workspace_location(server):
+    """Build workspace controls and safe repair defaults for a recognized Unified MCP."""
+    location = unified_workspace_location(server)
+    if not location:
         return None
+    project_dir, _settings_path, env = location
+    fallback_root = env.get("WORKSPACE_ROOT", "").strip() or str(project_dir)
     try:
         current = read_unified_workspace_settings(server)
         if not current:
@@ -1474,9 +1546,19 @@ def unified_workspace_controls(server: dict[str, Any]) -> dict[str, Any] | None:
             "permission_mode": current["permission_mode"],
             "access_mode": current["access_mode"],
             "allowed_root": current["allowed_root"],
+            "workspace_root": current["workspace_root"],
+            "max_read_lines": current["settings"]["maxReadLines"],
         }
     except Exception as exc:
-        return {"valid": False, "error": str(exc)[:500]}
+        return {
+            "valid": False,
+            "error": str(exc)[:500],
+            "permission_mode": "safe",
+            "access_mode": "restricted",
+            "allowed_root": fallback_root,
+            "workspace_root": fallback_root,
+            "max_read_lines": 500,
+        }
 
 
 def set_unified_workspace_permission(server: dict[str, Any], permission_mode: str) -> dict[str, Any]:
@@ -1500,6 +1582,76 @@ def set_unified_workspace_permission(server: dict[str, Any], permission_mode: st
         "allowed_root": current["allowed_root"],
     }
 
+
+
+def set_unified_workspace_settings(server: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    """Save workspace boundary and read-size settings for the Unified MCP."""
+    location = unified_workspace_location(server)
+    if not location:
+        raise ValueError("This is not a supported local Unified MCP server.")
+    project_dir, settings_path, env = location
+    fallback_root = env.get("WORKSPACE_ROOT", "").strip() or str(project_dir)
+    try:
+        current = read_unified_workspace_settings(server)
+    except Exception:
+        current = {
+            "settings": {
+                "schemaVersion": 2, "accessMode": "restricted",
+                "allowedRoot": fallback_root, "permissionMode": "safe",
+                "maxReadLines": 500, "maxReadChars": 32000,
+            },
+            "exists": settings_path.is_file(),
+            "workspace_root": fallback_root,
+        }
+    if not current:
+        raise ValueError("This is not a supported local Unified MCP server.")
+
+    access_mode = str(payload.get("access_mode", current["settings"].get("accessMode", "restricted"))).strip().lower()
+    permission_mode = str(payload.get("permission_mode", current["settings"].get("permissionMode", "safe"))).strip().lower()
+    if access_mode not in {"restricted", "unrestricted"}:
+        raise ValueError("Access must be Restricted or Unrestricted.")
+    if permission_mode not in {"safe", "operator"}:
+        raise ValueError("Permission mode must be Safe Mode or Operator Mode.")
+
+    root_value = str(payload.get("workspace_root") or current.get("workspace_root") or fallback_root).strip()
+    if not root_value:
+        raise ValueError("Choose a workspace folder.")
+    try:
+        root_path = Path(root_value).expanduser().resolve(strict=True)
+    except OSError as exc:
+        raise ValueError("The selected workspace folder does not exist or cannot be opened.") from exc
+    if not root_path.is_dir():
+        raise ValueError("The selected workspace path is not a folder.")
+
+    try:
+        read_lines_number = float(payload.get("max_read_lines", current["settings"].get("maxReadLines", 500)))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Maximum lines per read must be a whole number.") from exc
+    if not read_lines_number.is_integer() or not 100 <= read_lines_number <= 2000:
+        raise ValueError("Maximum lines per read must be between 100 and 2,000.")
+
+    settings = dict(current["settings"])
+    settings["schemaVersion"] = 2
+    settings["accessMode"] = access_mode
+    settings["allowedRoot"] = str(root_path) if access_mode == "restricted" else None
+    settings["permissionMode"] = permission_mode
+    settings["maxReadLines"] = int(read_lines_number)
+    backup = atomic_json_write(settings_path, settings, make_backup=bool(current["exists"]))
+
+    server_env = server.get("env", {})
+    if not isinstance(server_env, dict):
+        server_env = {}
+    server_env = {str(key): str(value) for key, value in server_env.items()}
+    server_env["WORKSPACE_ROOT"] = str(root_path)
+    server["env"] = server_env
+    return {
+        "access_mode": access_mode,
+        "permission_mode": permission_mode,
+        "workspace_root": str(root_path),
+        "allowed_root": str(root_path) if access_mode == "restricted" else None,
+        "max_read_lines": int(read_lines_number),
+        "backup_created": bool(backup),
+    }
 
 
 def unified_memory_location(server: dict[str, Any]) -> tuple[Path, Path, dict[str, str]] | None:
@@ -1616,7 +1768,7 @@ HTML = r'''<!doctype html>
 <div class="grid stats"><div class="stat"><label>MCP servers</label><strong id="statServers">0</strong></div><div class="stat"><label>Connected to LM Studio</label><strong id="statRegistered">0</strong></div><div class="stat"><label>Specialized integrations</label><strong id="statSpecialized">0</strong></div></div>
 <div class="panel" id="lmPanel"><div class="row"><div><h2>LM Studio</h2><p id="lmStatusText">Checking for LM Studio…</p></div><span class="spacer"></span><span class="status" id="lmStatusBadge">Checking</span></div><div class="meta" id="lmMeta"></div><div class="row" id="lmActions"></div><div id="lmConnectHint" class="notice hide">Select the folder that contains the LM Studio application.</div></div>
 <div class="section-head"><div><h2>Your MCP servers</h2><p>Open a server to manage its tools.</p></div><button class="btn small" onclick="navigate('general')">View all</button></div><div id="recentServers" class="grid server-grid"></div></section>
-<section id="page-general" class="hide"><div id="generalList"><div class="panel"><div class="row"><div><h2>General Integrations</h2><p>Add an MCP folder or connect a remote server.</p></div><span class="spacer"></span><button class="btn primary" onclick="chooseMcpFolder()">＋ Add MCP folder</button><button class="btn" onclick="openRemoteModal()">Add remote MCP</button></div><div class="row" style="margin-top:12px"><button class="btn small" onclick="importFromLM()">Import existing LM Studio MCPs</button></div></div><div id="generalServers" class="grid server-grid"></div></div><div id="serverDetail" class="hide"></div></section>
+<section id="page-general" class="hide"><div id="generalList"><div class="panel"><div class="row"><div><h2>General Integrations</h2><p>Add an MCP folder or connect a remote server.</p></div><span class="spacer"></span><button class="btn primary" onclick="chooseMcpFolder()">＋ Add MCP folder</button><button class="btn" onclick="openNpmPackageModal()">Add npm package</button><button class="btn" onclick="openRemoteModal()">Add remote MCP</button></div><div class="row" style="margin-top:12px"><button class="btn small" onclick="importFromLM()">Import existing LM Studio MCPs</button></div></div><div id="generalServers" class="grid server-grid"></div></div><div id="serverDetail" class="hide"></div></section>
 
 <section id="page-memory" class="hide">
   <div class="panel">
@@ -1658,6 +1810,7 @@ HTML = r'''<!doctype html>
 <section id="page-specialized" class="hide"><div class="panel"><div class="row"><div><h2>Specialized Integrations</h2><p>Add-on dashboards for MCPs that need extra settings or custom controls.</p></div><span class="spacer"></span><button class="btn primary" onclick="openExtensionChooser()">＋ Install integration</button><input id="extensionFile" type="file" accept=".zip,application/zip" class="hide" onchange="installExtension(event)"></div><p class="muted" style="font-size:12px;margin-top:10px">Select a ZIP package for a specialized integration. To add an MCP server folder, use General Integrations instead.</p></div><div id="specializedCards" class="grid integration-grid"></div><div id="specializedDetail" class="hide"></div></section>
 </main></div>
 <div class="modal-backdrop" id="folderPreviewModal"><div class="modal"><div class="modal-head"><h2 id="folderPreviewTitle">MCP found</h2><button class="close" onclick="closeFolderPreview()">×</button></div><div id="folderPreviewBody"></div><div class="modal-foot"><button class="btn" onclick="closeFolderPreview()">Cancel</button><button class="btn primary" id="addFolderButton" onclick="addSelectedFolder()">Add to LM Studio</button></div></div></div>
+<div class="modal-backdrop" id="npmPackageModal"><div class="modal"><div class="modal-head"><h2>Add MCP from npm</h2><button class="close" onclick="$('npmPackageModal').classList.remove('open')">×</button></div><div class="field"><label>Name in MCP Manager</label><input id="npmMcpName" placeholder="Filesystem MCP"></div><div class="field"><label>npm package</label><input id="npmMcpPackage" placeholder="@modelcontextprotocol/server-filesystem"></div><div class="field"><label>Package arguments (optional, one per line)</label><textarea id="npmMcpArgs" rows="3" placeholder="D:\\AI\\model_playground"></textarea><small>Each line is passed as one argument. The package runs with your Windows account permissions.</small></div><div class="notice warn">Only install packages from publishers you trust. npx downloads the package the first time the MCP starts. Check the package's Node.js requirements before connecting it.</div><div class="modal-foot"><button class="btn" onclick="$('npmPackageModal').classList.remove('open')">Cancel</button><button class="btn primary" onclick="addNpmPackageMcp()">Add package</button></div></div></div>
 <div class="modal-backdrop" id="remoteModal"><div class="modal"><div class="modal-head"><h2>Add remote MCP</h2><button class="close" onclick="$('remoteModal').classList.remove('open')">×</button></div><div class="field"><label>Name</label><input id="remoteName" placeholder="Example MCP"></div><div class="field"><label>Server address</label><input id="remoteUrl" type="url" placeholder="https://example.com/mcp"></div><details><summary>Sign-in token (optional)</summary><div class="field"><label>Access token</label><input id="remoteToken" type="password" placeholder="Paste token"></div></details><div class="modal-foot"><button class="btn" onclick="$('remoteModal').classList.remove('open')">Cancel</button><button class="btn primary" onclick="addRemoteMcp()">Connect</button></div></div></div>
 
 <div class="toast" id="toast"></div>
@@ -1788,23 +1941,44 @@ function showFolderPreview(){const x=pendingFolder;if(!x)return;$('folderPreview
 function closeFolderPreview(){$('folderPreviewModal').classList.remove('open');pendingFolder=null}
 async function pickMcpEntry(){try{const picked=await api('/api/pick-mcp-entry',{method:'POST',body:JSON.stringify({folder:pendingFolder.folder})});if(picked.cancelled)return;pendingFolder=picked;showFolderPreview()}catch(e){toast(e.message,true)}}
 async function addSelectedFolder(){if(!pendingFolder)return;const b=$('addFolderButton');b.disabled=true;b.textContent='Setting up…';try{const r=await api('/api/add-from-folder',{method:'POST',body:JSON.stringify({folder:pendingFolder.folder,entry_file:pendingFolder.entry_file||''})});closeFolderPreview();await refresh();if(r.server?.id)openServer(r.server.id);toast(r.registered?'Added to LM Studio.':'Added, but LM Studio needs attention.',!r.registered)}catch(e){toast(e.message,true)}finally{b.disabled=!pendingFolder?.detected;b.textContent='Add to LM Studio'}}
+function openNpmPackageModal(){
+ $('npmMcpName').value='';$('npmMcpPackage').value='';$('npmMcpArgs').value='';
+ $('npmPackageModal').classList.add('open')
+}
+async function addNpmPackageMcp(){
+ const name=$('npmMcpName').value.trim(),pkg=$('npmMcpPackage').value.trim();
+ const args=$('npmMcpArgs').value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
+ if(!pkg){toast('Enter an npm package name.',true);return}
+ try{
+  const r=await api('/api/add-npm-package',{method:'POST',body:JSON.stringify({name,package:pkg,args})});
+  $('npmPackageModal').classList.remove('open');await refresh();
+  if(r.server?.id)openServer(r.server.id);
+  toast(r.message||'npm MCP added.',!r.registered);
+ }catch(e){toast(e.message,true)}
+}
 function openRemoteModal(){$('remoteName').value='';$('remoteUrl').value='';$('remoteToken').value='';$('remoteModal').classList.add('open')}
 async function addRemoteMcp(){const name=$('remoteName').value.trim(),url=$('remoteUrl').value.trim(),token=$('remoteToken').value.trim();if(!name||!url){toast('Enter a name and server address.',true);return}try{const r=await api('/api/add-remote',{method:'POST',body:JSON.stringify({name,url,token})});$('remoteModal').classList.remove('open');await refresh();if(r.server?.id)openServer(r.server.id);toast(r.registered?'Connected to LM Studio.':'Added, but could not connect to LM Studio.',!r.registered)}catch(e){toast(e.message,true)}}
 function openServer(id){activeServer=id;activePage='general';navigate('general');renderServerDetail()}
 function backToServers(){activeServer=null;$('serverDetail').classList.add('hide');$('generalList').classList.remove('hide');$('pageTitle').textContent='General Integrations';$('pageEyebrow').textContent=titles.general[0]}
 function workspaceControlsHtml(s){
- const ws=s.workspace_controls;
- if(!ws)return '';
- if(!ws.valid)return '<div class="panel"><h2>Workspace permissions</h2><div class="notice">Unified MCP settings could not be read: '+esc(ws.error||'Unknown settings error')+'</div></div>';
- const selectedSafe=ws.permission_mode==='safe'?'selected':'';
- const selectedOperator=ws.permission_mode==='operator'?'selected':'';
- const scope=ws.access_mode==='restricted'
-  ? 'Restricted to <code>'+esc(ws.allowed_root||'Configured folder')+'</code>.'
-  : '<span class="status warn">Unrestricted access</span> The workspace tools can address locations outside a selected folder.';
- const explanation=ws.permission_mode==='operator'
-  ? 'Operator Mode is active. The edit tool can create, overwrite, move, rename, and delete files within the configured access scope.'
-  : 'Safe Mode is active. Workspace tools can read and search files, but file editing is disabled.';
- return '<div class="panel"><div class="section-head" style="margin-top:0"><div><h2>Workspace permissions</h2><p>Built-in controls for Unified MCP.</p></div><span class="status '+(ws.permission_mode==='operator'?'warn':'good')+'">'+(ws.permission_mode==='operator'?'Operator Mode':'Safe Mode')+'</span></div><div class="field" style="max-width:320px"><label>Permission mode</label><select onchange="setWorkspaceMode(\''+esc(s.id)+'\',this.value,this)"><option value="safe" '+selectedSafe+'>Safe Mode — read and search</option><option value="operator" '+selectedOperator+'>Operator Mode — allow editing</option></select></div><div class="meta" style="margin-top:12px">Workspace scope: '+scope+'</div><div class="notice" style="margin-top:12px">'+explanation+' LM Studio may still ask you to approve tool use.</div></div>';
+ const ws=s.workspace_controls;if(!ws)return '';
+ const root=ws.workspace_root||ws.allowed_root||'';
+ const lines=Math.max(100,Math.min(2000,Number(ws.max_read_lines)||500));
+ const safeSelected=ws.permission_mode==='safe'?'selected':'';
+ const operatorSelected=ws.permission_mode==='operator'?'selected':'';
+ const restrictedSelected=ws.access_mode==='restricted'?'selected':'';
+ const unrestrictedSelected=ws.access_mode==='unrestricted'?'selected':'';
+ const error=ws.valid===false?'<div class="notice warn">Workspace settings need attention: '+esc(ws.error||'Invalid settings')+'. Choose a valid folder and save to repair them.</div>':'';
+ const status=ws.access_mode==='restricted'?'Restricted to the selected folder. Absolute paths outside it are rejected.':'Unrestricted access is enabled. The model can address other folders available to this account.';
+ return `<div class="panel"><div class="section-head" style="margin-top:0"><div><h2>Workspace and read settings</h2><p>Choose exactly which folder the model can access and how much source one read call can return.</p></div><span class="status ${ws.access_mode==='restricted'?'good':'warn'}">${ws.access_mode==='restricted'?'Restricted':'Unrestricted'}</span></div>${error}
+ <div class="field"><label>Workspace folder</label><div class="row"><input id="workspaceRoot_${esc(s.id)}" style="flex:1;min-width:0" value="${esc(root)}" placeholder="Choose the project folder"><button class="btn small" onclick="pickWorkspaceFolder('${esc(s.id)}')">Browse</button></div><small>This is the actual allowed root, not the MCP installation folder.</small></div>
+ <div class="row" style="align-items:flex-start;gap:16px;flex-wrap:wrap">
+  <div class="field" style="flex:1;min-width:220px"><label>Access boundary</label><select id="workspaceAccess_${esc(s.id)}"><option value="restricted" ${restrictedSelected}>Restricted — selected folder only</option><option value="unrestricted" ${unrestrictedSelected}>Unrestricted — any accessible folder</option></select></div>
+  <div class="field" style="flex:1;min-width:220px"><label>Permission mode</label><select id="workspacePermission_${esc(s.id)}"><option value="safe" ${safeSelected}>Safe — read and search only</option><option value="operator" ${operatorSelected}>Operator — allow file changes</option></select></div>
+ </div>
+ <div class="field"><label>Maximum lines per read: <strong id="workspaceLinesValue_${esc(s.id)}">${lines}</strong></label><input id="workspaceLines_${esc(s.id)}" type="range" min="100" max="2000" step="25" value="${lines}" oninput="$('workspaceLinesValue_${esc(s.id)}').textContent=this.value"><small>Smaller limits reduce context per call; larger limits let the model retrieve more source in fewer calls. This sets the Unified MCP's per-read line ceiling.</small></div>
+ <div class="row" style="justify-content:flex-end"><button class="btn primary" onclick="saveWorkspaceSettings('${esc(s.id)}',this)">Save workspace settings</button></div>
+ <div class="notice ${ws.access_mode==='unrestricted'?'warn':''}" style="margin-top:12px">${status} ${ws.permission_mode==='operator'?'Operator Mode enables create, overwrite, move, rename, and delete within the access scope.':'Safe Mode disables file editing.'} Changes are reloaded by the running MCP. Reconnect in LM Studio if its tool list does not refresh.</div></div>`;
 }
 function renderServerDetail(){
  const s=state.servers.find(x=>x.id===activeServer);
@@ -1822,6 +1996,27 @@ function renderServerDetail(){
   toolsHtml=`<div class="tool-list">${tools.map(t=>`<div class="tool"><div class="tool-info"><strong>${esc(t.name)}</strong><p>${esc(t.description||'No description provided.')}</p></div><label class="switch" title="Show or hide this tool in LM Studio"><input type="checkbox" ${disabled.has(t.name)?'':'checked'} onchange="toggleTool('${esc(s.id)}','${esc(t.name)}',this.checked,this)" aria-label="Enable ${esc(t.name)}"><span class="switch-ui"></span></label></div>`).join('')}</div>`;
  }
  $('serverDetail').innerHTML=`<div class="panel"><div class="row"><button class="btn small" onclick="backToServers()">← All MCPs</button><span class="spacer"></span>${serverStatus(s)}</div><div class="section-head"><div><h2>${esc(s.name)}</h2><p>${s.transport==='http'?'Remote MCP':'Local MCP'}</p></div><label class="switch"><span>Available in LM Studio</span><input type="checkbox" ${s.enabled!==false?'checked':''} onchange="toggleServer('${esc(s.id)}',this.checked,this)"><span class="switch-ui"></span></label></div><div class="row"><span class="muted" style="font-size:12px">${s.registered?'Connected to LM Studio':'Not connected to LM Studio'}</span><span class="spacer"></span><button class="btn small" onclick="discoverTools('${esc(s.id)}')" ${s.transport==='http'?'disabled':''}>Refresh tools</button><button class="btn small danger" onclick="deleteServerById('${esc(s.id)}')">Remove MCP</button></div></div>${workspaceHtml}<div class="panel"><div class="section-head" style="margin-top:0"><div><h2>Available tools</h2><p>${s.transport==='http'?'Choose remote tools in LM Studio.':'Switch off any tool you do not want this MCP to provide.'}</p></div></div>${toolsHtml}</div><div class="panel"><h2>Tool approvals</h2><p>LM Studio manages tool approvals. When it asks, choose <b>Allow once</b> or <b>Always allow</b>. Saved choices are managed in LM Studio under <b>App Settings → Tools &amp; Integrations</b>.</p><div class="row" style="margin-top:12px"><button class="btn small" onclick="openLmStudio()">Open LM Studio</button></div></div>`;
+}
+async function pickWorkspaceFolder(id){
+ try{const result=await api('/api/pick-workspace-folder',{method:'POST',body:'{}'});if(!result.cancelled)$('workspaceRoot_'+id).value=result.folder}catch(e){toast(e.message,true)}
+}
+async function saveWorkspaceSettings(id,button){
+ const root=$('workspaceRoot_'+id).value.trim();
+ const access=$('workspaceAccess_'+id).value;
+ const permission=$('workspacePermission_'+id).value;
+ const lines=Number($('workspaceLines_'+id).value);
+ if(!root){toast('Choose a workspace folder first.',true);return}
+ if(access==='unrestricted'&&!confirm('Unrestricted access lets the model read or change files anywhere your account can access, depending on Permission Mode. Continue?'))return;
+ if(permission==='operator'&&!confirm('Operator Mode allows the model to create, overwrite, move, rename, and delete files within the selected scope. Continue?'))return;
+ if(button)button.disabled=true;
+ try{
+  const result=await api('/api/servers/'+encodeURIComponent(id)+'/workspace-settings',{method:'POST',body:JSON.stringify({workspace_root:root,access_mode:access,permission_mode:permission,max_read_lines:lines})});
+  await refresh();if(activeServer===id)renderServerDetail();
+  let message='Workspace saved. Root: '+result.workspace_root+'. Maximum read: '+result.max_read_lines+' lines.';
+  if(result.lmstudio_warning)message+=' LM Studio entry was not updated: '+result.lmstudio_warning;
+  else if(result.lmstudio_updated)message+=' LM Studio configuration was updated.';
+  toast(message,!!result.lmstudio_warning);
+ }catch(e){toast(e.message,true)}finally{if(button)button.disabled=false}
 }
 async function setWorkspaceMode(id,mode,control){
  if(mode==='operator'&&!confirm('Enable Operator Mode? This makes the edit tool available to the model. It can create, overwrite, move, rename, and delete files within the configured workspace scope. Continue?')){
@@ -2008,6 +2203,16 @@ class Handler(BaseHTTPRequestHandler):
                         subprocess.Popen([executable], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 self._json(200, {"opened": True})
                 return
+            if path == "/api/pick-workspace-folder":
+                selected = choose_mcp_folder("Choose the folder the model is allowed to access")
+                if not selected:
+                    self._json(200, {"cancelled": True})
+                    return
+                folder = Path(selected).expanduser().resolve()
+                if not folder.is_dir():
+                    raise ValueError("Choose an existing folder.")
+                self._json(200, {"folder": str(folder)})
+                return
             if path == "/api/pick-mcp-folder":
                 selected = choose_mcp_folder()
                 if not selected:
@@ -2027,6 +2232,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/add-from-folder":
                 self._json(200, add_folder_mcp(str(payload.get("folder", "")), str(payload.get("entry_file", ""))))
+                return
+            if path == "/api/add-npm-package":
+                result = add_npm_package_mcp(payload)
+                self._json(201, result)
                 return
             if path == "/api/add-remote":
                 name = str(payload.get("name", "")).strip()
@@ -2097,6 +2306,25 @@ class Handler(BaseHTTPRequestHandler):
                     imported += 1
                 save_config(cfg)
                 self._json(200, {"imported": imported})
+                return
+            workspace_settings_match = re.fullmatch(r"/api/servers/([^/]+)/workspace-settings", path)
+            if workspace_settings_match:
+                sid = unquote(workspace_settings_match.group(1))
+                cfg = load_config()
+                server = next((item for item in cfg["servers"] if item.get("id") == sid), None)
+                if not server:
+                    raise KeyError("MCP server not found.")
+                result = set_unified_workspace_settings(server, payload)
+                save_config(cfg)
+                if server.get("lmstudio_registered"):
+                    try:
+                        apply_server_to_lmstudio(sid)
+                        result["lmstudio_updated"] = True
+                    except Exception as exc:
+                        result["lmstudio_updated"] = False
+                        result["lmstudio_warning"] = str(exc)[:400]
+                log("INFO", f"Updated Unified MCP '{server.get('name', sid)}' workspace settings.")
+                self._json(200, result)
                 return
             workspace_mode_match = re.fullmatch(r"/api/servers/([^/]+)/workspace-mode", path)
             if workspace_mode_match:

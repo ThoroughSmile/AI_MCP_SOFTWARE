@@ -1,1 +1,34 @@
-A customizable MCP management platform with native interfaces for specialized integrations.
+# MCP Manager 0.4.0
+
+A local-first interface for configuring MCP servers and managing the tools exposed to LM Studio.
+
+## Start
+
+Run `app.py` with Python 3.10 or newer. MCP Manager uses the Python standard library and stores its settings under `~/.mcp-manager` (on Windows, in the user profile). The existing double-click `app.py` workflow is supported.
+
+## Add MCP servers
+
+General Integrations supports existing local MCP folders, remote HTTP MCP endpoints, imported LM Studio configurations, and npm packages.
+
+For an npm package, select **Add npm package**, enter its package name, and provide optional command-line arguments one per line. MCP Manager uses `npx` and its local stdio proxy so Windows `.cmd` launchers are handled consistently. The first start may download the package. Only install packages from publishers you trust: package code runs with the same operating-system permissions as the account running the MCP.
+
+Package runtime requirements vary. Check the package documentation before connecting it. For example, the current official Model Context Protocol Filesystem MCP package requires Node.js 24 or later.
+
+## Unified MCP workspace controls
+
+When a configured local Unified MCP is selected, its settings panel lets you choose:
+
+- The exact folder the model can access.
+- Restricted access to that folder, or Unrestricted access.
+- Safe Mode (read/search only) or Operator Mode (file changes enabled).
+- Maximum lines returned by one read call, from 100 to 2,000.
+
+The folder picker sets the selected folder directly in the Unified MCP's existing `workspace-settings.json`. Restricted mode checks resolved paths against that folder, including absolute paths. Settings changes are picked up by the running Unified MCP; MCP Manager also updates the saved launch environment for the next start. Existing settings are backed up before replacement.
+
+## Memory
+
+The Memory page manages the same storage used by Unified MCP; it does not create a second memory database. The three built-in profiles are Save File 1, Save File 2, and Save File 3. Existing Personal, Projects, and Reference databases are renamed in place on upgrade, and the previously active profile is carried across.
+
+## Data and permissions
+
+MCP Manager does not copy project files or memory databases into its own configuration folder. It stores server definitions and connection settings locally. Remote servers and npm packages should only be added when their publishers and requested permissions are understood.
