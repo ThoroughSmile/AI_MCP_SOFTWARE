@@ -19,6 +19,7 @@ import os
 import queue
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -1193,11 +1194,30 @@ def install_extension_zip(encoded: str) -> dict[str, Any]:
     try:
         from io import BytesIO
         with zipfile.ZipFile(BytesIO(raw)) as archive:
+            entries = archive.infolist()
+            if len(entries) > 2_000:
+                raise ValueError("Integration packages may contain no more than 2,000 files and folders.")
             total = 0
-            for info in archive.infolist():
+            seen_paths: set[str] = set()
+            for info in entries:
                 member = PurePosixPath(info.filename)
-                if member.is_absolute() or ".." in member.parts or "\\" in info.filename or any(":" in part for part in member.parts):
+                normalized_name = member.as_posix().rstrip("/")
+                if (
+                    not normalized_name
+                    or member.is_absolute()
+                    or ".." in member.parts
+                    or "\\" in info.filename
+                    or "\x00" in info.filename
+                    or any(":" in part for part in member.parts)
+                ):
                     raise ValueError("The integration package contains an unsafe file path.")
+                if normalized_name in seen_paths:
+                    raise ValueError("The integration package contains duplicate file paths.")
+                seen_paths.add(normalized_name)
+                file_type = stat.S_IFMT(info.external_attr >> 16)
+                allowed_types = {0, stat.S_IFREG, stat.S_IFDIR}
+                if file_type == stat.S_IFLNK or file_type not in allowed_types:
+                    raise ValueError("The integration package contains a symbolic link or unsupported file type.")
                 total += info.file_size
                 if total > 25 * 1024 * 1024:
                     raise ValueError("Uncompressed integration package is too large.")
@@ -2300,6 +2320,32 @@ function closeSpecialized(){activeIntegration=null;activeIntegrationServer='';$(
 wireMemoryUi();refresh();setInterval(refresh,15000);
 </script></body></html>'''
 
+def local_http_request_allowed(host_header: str, origin: str | None = None, port: int = PORT) -> bool:
+    """Reject non-loopback Host headers and cross-origin browser requests."""
+    allowed_hosts = {"localhost", "127.0.0.1", "::1"}
+    try:
+        host = urlparse(f"http://{host_header}")
+        if host.username or host.password or (host.hostname or "").casefold() not in allowed_hosts:
+            return False
+        if host.port != port or host.path or host.params or host.query or host.fragment:
+            return False
+        if not origin:
+            # Non-browser local clients often omit Origin; the Host check still applies.
+            return True
+        parsed_origin = urlparse(origin)
+        if parsed_origin.scheme != "http" or parsed_origin.username or parsed_origin.password:
+            return False
+        if (parsed_origin.hostname or "").casefold() not in allowed_hosts:
+            return False
+        if parsed_origin.port != port or parsed_origin.path not in {"", "/"}:
+            return False
+        if parsed_origin.params or parsed_origin.query or parsed_origin.fragment:
+            return False
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = f"MCPManager/{APP_VERSION}"
     def log_message(self, fmt: str, *args: Any) -> None:
@@ -2328,22 +2374,10 @@ class Handler(BaseHTTPRequestHandler):
         return value
 
     def _origin_ok(self) -> bool:
-        """Accept same-local-app requests across localhost/127.0.0.1 aliases only."""
-        origin = self.headers.get("Origin")
-        if not origin:
-            return True
-        try:
-            parsed = urlparse(origin)
-            if parsed.scheme != "http" or parsed.username or parsed.password:
-                return False
-            if (parsed.hostname or "").casefold() not in {"localhost", "127.0.0.1", "::1"}:
-                return False
-            if parsed.port != PORT:
-                return False
-            host = urlparse("http://" + self.headers.get("Host", "")).hostname or ""
-            return host.casefold() in {"localhost", "127.0.0.1", "::1"}
-        except Exception:
-            return False
+        return local_http_request_allowed(
+            self.headers.get("Host", ""),
+            self.headers.get("Origin"),
+        )
 
     def _error(self, exc: Exception) -> None:
         code = 404 if isinstance(exc, KeyError) else 400
@@ -2352,6 +2386,9 @@ class Handler(BaseHTTPRequestHandler):
         self._json(code, {"error": message})
 
     def do_GET(self) -> None:  # noqa: N802
+        if not self._origin_ok():
+            self._json(403, {"error": "Local request host/origin rejected."})
+            return
         path = urlparse(self.path).path
         try:
             if path in {"/", "/index.html"}:
@@ -2403,7 +2440,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         if not self._origin_ok():
-            self._json(403, {"error": "Request origin rejected."})
+            self._json(403, {"error": "Local request host/origin rejected."})
             return
         path = urlparse(self.path).path
         try:
