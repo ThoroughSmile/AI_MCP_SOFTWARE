@@ -128,6 +128,63 @@ class ManagerUnitTests(unittest.TestCase):
             allowed = next(item for item in replies if item.get("id") == 4)
             self.assertEqual(allowed["result"]["content"][0]["text"], "safe ran")
 
+    def test_apply_creates_backup_and_registers_server(self):
+        with tempfile.TemporaryDirectory(prefix="manager-apply-") as folder:
+            root = Path(folder)
+            config_path = root / "config.json"
+            lmstudio_path = root / "mcp.json"
+            server = {
+                "id": "fixture", "name": "Fixture", "transport": "stdio",
+                "enabled": True, "command": sys.executable, "args": ["fixture.py"],
+                "env": {}, "cwd": folder, "lmstudio_key": "Fixture",
+                "lmstudio_registered": False, "last_applied_fingerprint": "",
+                "disabled_tools": [], "manager_proxy": False,
+            }
+            with patch.multiple(
+                app, DATA_DIR=root, CONFIG_PATH=config_path,
+                USER_EXTENSIONS_DIR=root / "specialized_integrations",
+            ):
+                app.save_config({
+                    "schema_version": 2, "servers": [server],
+                    "settings": {"lmstudio_config_path": str(lmstudio_path), "lmstudio_api_url": "http://127.0.0.1:1234"},
+                })
+                result = app.apply_server_to_lmstudio("fixture")
+                saved = json.loads(lmstudio_path.read_text(encoding="utf-8"))
+                self.assertIn("Fixture", saved["mcpServers"])
+                self.assertTrue(Path(result["backup"]).is_file())
+                current = app.load_config()["servers"][0]
+                self.assertTrue(current["lmstudio_registered"])
+                self.assertEqual(current["last_applied_fingerprint"], app.fingerprint(saved["mcpServers"]["Fixture"]))
+
+    def test_apply_refuses_to_overwrite_manual_lmstudio_changes(self):
+        with tempfile.TemporaryDirectory(prefix="manager-conflict-") as folder:
+            root = Path(folder)
+            config_path = root / "config.json"
+            lmstudio_path = root / "mcp.json"
+            server = {
+                "id": "fixture", "name": "Fixture", "transport": "stdio",
+                "enabled": True, "command": sys.executable, "args": ["fixture.py"],
+                "env": {}, "cwd": folder, "lmstudio_key": "Fixture",
+                "lmstudio_registered": False, "last_applied_fingerprint": "",
+                "disabled_tools": [], "manager_proxy": False,
+            }
+            with patch.multiple(
+                app, DATA_DIR=root, CONFIG_PATH=config_path,
+                USER_EXTENSIONS_DIR=root / "specialized_integrations",
+            ):
+                app.save_config({
+                    "schema_version": 2, "servers": [server],
+                    "settings": {"lmstudio_config_path": str(lmstudio_path), "lmstudio_api_url": "http://127.0.0.1:1234"},
+                })
+                app.apply_server_to_lmstudio("fixture")
+                external = json.loads(lmstudio_path.read_text(encoding="utf-8"))
+                external["mcpServers"]["Fixture"]["args"] = ["manually-edited.js"]
+                lmstudio_path.write_text(json.dumps(external), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "changed outside MCP Manager"):
+                    app.apply_server_to_lmstudio("fixture")
+                preserved = json.loads(lmstudio_path.read_text(encoding="utf-8"))
+                self.assertEqual(preserved["mcpServers"]["Fixture"]["args"], ["manually-edited.js"])
+
     def test_extension_archive_rejects_path_traversal(self):
         with tempfile.TemporaryDirectory(prefix="manager-zip-") as folder:
             archive_path = Path(folder) / "unsafe.zip"
