@@ -1824,7 +1824,7 @@ def add_npm_package_mcp(payload: dict[str, Any]) -> dict[str, Any]:
         registration_message = str(exc)
         log("WARNING", f"npm MCP '{name}' was saved but not linked to LM Studio: {exc}")
     log("INFO", f"Added npm MCP '{name}' using package {package_spec}.")
-    safe_record = {key: value for key, value in record.items() if key not in {"env", "headers", "lmstudio_extra"}}
+    safe_record = public_server_record(record)
     return {
         "server": safe_record, "registered": registered,
         "message": "Added to LM Studio. npx downloads the package when the MCP starts." if registered else "Added to MCP Manager. LM Studio connection needs attention.",
