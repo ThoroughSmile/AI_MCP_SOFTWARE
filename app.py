@@ -955,6 +955,18 @@ class MCPHTTPProbe:
         self.session_id: str | None = None
         self.protocol_version = MCP_PROTOCOL_VERSION
 
+    def _redact_secrets(self, value: str) -> str:
+        redacted = str(value)
+        for secret in self.headers.values():
+            secret_value = str(secret)
+            if not secret_value:
+                continue
+            redacted = redacted.replace(secret_value, "[redacted]")
+            parts = secret_value.split(None, 1)
+            if len(parts) == 2 and parts[1]:
+                redacted = redacted.replace(parts[1], "[redacted]")
+        return redacted
+
     def _decode_messages(
         self,
         body: bytes,
@@ -1003,7 +1015,7 @@ class MCPHTTPProbe:
                             detail = f"JSON-RPC error {code}: {message}" if code is not None else message
                         else:
                             detail = str(error)
-                        raise RuntimeError(f"Remote MCP request failed: {detail}")
+                        raise RuntimeError(f"Remote MCP request failed: {self._redact_secrets(detail)}")
                     result = item.get("result")
                     if not isinstance(result, dict):
                         raise RuntimeError("The remote MCP returned an invalid result object.")
@@ -1043,14 +1055,15 @@ class MCPHTTPProbe:
                 body = response.read(self.MAX_RESPONSE_BYTES + 1)
                 response_headers = response.headers
         except HTTPError as exc:
-            try:
-                detail = exc.read(1200).decode("utf-8", errors="replace").strip()
-            except Exception:
-                detail = ""
-            suffix = f" Response: {detail[:800]}" if detail else ""
-            raise RuntimeError(f"Remote MCP returned HTTP {exc.code}.{suffix}") from exc
+            # Never include a remote response body in diagnostics: servers may echo
+            # Authorization, Cookie, or API-key values from the request.
+            raise RuntimeError(f"Remote MCP returned HTTP {exc.code}.") from exc
         except (URLError, TimeoutError, OSError) as exc:
-            raise RuntimeError(f"Could not complete an MCP request to the remote endpoint: {exc}") from exc
+            # URL query strings may themselves contain credentials; don't echo the
+            # underlying exception text, which can include the full request URL.
+            raise RuntimeError(
+                f"Could not complete an MCP request to the remote endpoint ({type(exc).__name__})."
+            ) from exc
 
         if len(body) > self.MAX_RESPONSE_BYTES:
             raise RuntimeError("The remote MCP response exceeded the 2 MB safety limit.")
