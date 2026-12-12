@@ -2945,12 +2945,14 @@ def run_stdio_proxy(server_id: str) -> int:
                 pass
 
     def current_disabled_tools() -> set[str]:
-        try:
-            latest = load_config()
-            entry = next((item for item in latest["servers"] if item.get("id") == server_id), None)
-            return set(str(x) for x in (entry or {}).get("disabled_tools", []))
-        except Exception:
-            return set()
+        latest = load_config()
+        entry = next((item for item in latest["servers"] if item.get("id") == server_id), None)
+        if not entry or entry.get("transport") != "stdio" or not entry.get("enabled", True):
+            raise RuntimeError("The MCP is missing or disabled in the current Manager configuration.")
+        disabled = entry.get("disabled_tools", [])
+        if not isinstance(disabled, list) or any(not isinstance(name, str) or not name for name in disabled):
+            raise RuntimeError("The MCP tool permission list is invalid.")
+        return set(disabled)
 
     def child_stdout() -> None:
         assert child.stdout
@@ -2970,13 +2972,25 @@ def run_stdio_proxy(server_id: str) -> int:
                 with pending_lock:
                     method = pending_methods.pop(request_key, "")
                 if method == "tools/list" and isinstance(message.get("result"), dict):
-                    disabled = current_disabled_tools()
-                    tool_items = message["result"].get("tools", [])
-                    if isinstance(tool_items, list) and disabled:
-                        message["result"]["tools"] = [
-                            tool for tool in tool_items
-                            if not isinstance(tool, dict) or str(tool.get("name", "")) not in disabled
-                        ]
+                    try:
+                        disabled = current_disabled_tools()
+                    except Exception as exc:
+                        log("ERROR", f"Blocked MCP tool discovery because Manager permissions could not be verified: {exc}")
+                        message = {
+                            "jsonrpc": "2.0",
+                            "id": message.get("id"),
+                            "error": {
+                                "code": -32603,
+                                "message": "MCP Manager could not verify tool permissions; tool discovery is blocked.",
+                            },
+                        }
+                    else:
+                        tool_items = message["result"].get("tools", [])
+                        if isinstance(tool_items, list) and disabled:
+                            message["result"]["tools"] = [
+                                tool for tool in tool_items
+                                if not isinstance(tool, dict) or str(tool.get("name", "")) not in disabled
+                            ]
             emit(message)
 
     def child_stderr() -> None:
@@ -3025,7 +3039,19 @@ def run_stdio_proxy(server_id: str) -> int:
             params = message.get("params", {})
             if method == "tools/call" and isinstance(params, dict):
                 name = str(params.get("name", ""))
-                if name and name in current_disabled_tools():
+                try:
+                    disabled = current_disabled_tools()
+                except Exception as exc:
+                    log("ERROR", f"Blocked MCP tool call because Manager permissions could not be verified: {exc}")
+                    emit({
+                        "jsonrpc": "2.0", "id": message.get("id"),
+                        "error": {
+                            "code": -32603,
+                            "message": "MCP Manager could not verify tool permissions; the call is blocked.",
+                        },
+                    })
+                    continue
+                if name and name in disabled:
                     emit({
                         "jsonrpc": "2.0", "id": message.get("id"),
                         "error": {"code": -32602, "message": f"The '{name}' tool is disabled in MCP Manager."},
