@@ -31,7 +31,7 @@ The Memory page manages the same storage used by Unified MCP; it does not create
 
 ## Data and permissions
 
-MCP Manager does not copy project files or memory databases into its own configuration folder. It stores server definitions and connection settings locally. The Manager data directory and config file must be real directories/files rather than symbolic links, and `config.json` is limited to 4 MB. Remote servers and npm packages should only be added when their publishers and requested permissions are understood.
+MCP Manager does not copy project files or memory databases into its own configuration folder. It stores server definitions and connection settings locally. The Manager data directory, config file, and specialized-integration install root must be real directories/files rather than symbolic links, and `config.json` is limited to 4 MB. Remote MCP bearer tokens are stored locally and omitted from add-server API responses. Remote servers and npm packages should only be added when their publishers and requested permissions are understood.
 
 
 ## Security notes
