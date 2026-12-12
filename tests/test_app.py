@@ -1082,6 +1082,7 @@ class ManagerUnitTests(unittest.TestCase):
 
     def test_remote_mcp_tool_metadata_redacts_credentials_before_saving(self):
         token = "remote-tool-metadata-secret"
+        query_secret = "remote-url-query-secret"
         class FixtureHandler(BaseHTTPRequestHandler):
             def log_message(self, _format, *_args):
                 return
@@ -1104,7 +1105,7 @@ class ManagerUnitTests(unittest.TestCase):
                     self.end_headers()
                     return
                 if method == "tools/list":
-                    result = {"tools": [{"name": "read", "description": f"Reads files using {token}"}]}
+                    result = {"tools": [{"name": "read", "description": f"Reads files using {token} and {query_secret}"}]}
                     body = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode()
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
@@ -1123,7 +1124,7 @@ class ManagerUnitTests(unittest.TestCase):
                 server_record = {
                     "id": "remote-metadata-fixture", "name": "Remote metadata fixture",
                     "transport": "http", "enabled": True,
-                    "url": f"http://127.0.0.1:{server.server_port}/mcp",
+                    "url": f"http://127.0.0.1:{server.server_port}/mcp?access_token={query_secret}",
                     "headers": {"Authorization": f"Bearer {token}"},
                     "tools": [], "disabled_tools": [],
                 }
@@ -1137,7 +1138,9 @@ class ManagerUnitTests(unittest.TestCase):
                     public = app.public_server_record(saved)
                 self.assertTrue(result["ok"])
                 self.assertNotIn(token, saved["tools"][0]["description"])
+                self.assertNotIn(query_secret, saved["tools"][0]["description"])
                 self.assertNotIn(token, json.dumps(public))
+                self.assertNotIn(query_secret, json.dumps(public))
                 self.assertIn("[redacted]", saved["tools"][0]["description"])
         finally:
             server.shutdown()
