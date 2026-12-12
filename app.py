@@ -1693,7 +1693,14 @@ def read_unified_workspace_settings(server: dict[str, Any]) -> dict[str, Any] | 
         fallback_root = project_dir / fallback_root
     fallback_root = Path(os.path.abspath(fallback_root))
 
-    exists = settings_path.is_file()
+    try:
+        settings_info = settings_path.lstat()
+    except FileNotFoundError:
+        exists = False
+    else:
+        if stat.S_ISLNK(settings_info.st_mode) or not stat.S_ISREG(settings_info.st_mode):
+            raise ValueError("Unified MCP workspace settings must be a regular file, not a symbolic link.")
+        exists = True
     if exists:
         raw = json.loads(settings_path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
