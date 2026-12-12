@@ -289,16 +289,37 @@ def normalize_field(field: dict[str, Any]) -> dict[str, Any] | None:
     return out
 
 
+WINDOWS_RESERVED_PATH_NAMES = {
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$",
+}
+
+
+def is_portable_path_component(part: str) -> bool:
+    """Reject names that Windows cannot represent consistently."""
+    if not part or part.endswith((".", " ")):
+        return False
+    if any(ord(char) < 32 or char in '< >:"|?*'.replace(" ", "") for char in part):
+        return False
+    stem = part.split(".", 1)[0].rstrip(" .").upper()
+    if stem in WINDOWS_RESERVED_PATH_NAMES or re.fullmatch(r"(?:COM|LPT)[1-9¹²³]", stem):
+        return False
+    return len(part.encode("utf-16-le")) // 2 <= 240
+
+
 def safe_relative_path(value: Any) -> Path | None:
-    """Normalize a manifest-relative path and reject traversal/absolute paths."""
+    """Normalize a portable manifest-relative path and reject traversal/absolute paths."""
     raw = str(value or "").strip().replace("\\", "/")
     if not raw:
         return None
     parsed = PurePosixPath(raw)
-    if parsed.is_absolute() or ".." in parsed.parts or not parsed.parts or ":" in parsed.parts[0]:
+    if (
+        parsed.is_absolute()
+        or ".." in parsed.parts
+        or not parsed.parts
+        or any(not is_portable_path_component(part) for part in parsed.parts)
+    ):
         return None
     return Path(*parsed.parts)
-
 
 def extension_directories() -> list[Path]:
     return [LOCAL_EXTENSIONS_DIR, USER_EXTENSIONS_DIR]
@@ -1267,12 +1288,13 @@ def install_extension_zip(encoded: str) -> dict[str, Any]:
                     or ".." in member.parts
                     or "\\" in info.filename
                     or "\x00" in info.filename
-                    or any(":" in part for part in member.parts)
+                    or any(not is_portable_path_component(part) for part in member.parts)
                 ):
-                    raise ValueError("The integration package contains an unsafe file path.")
-                if normalized_name in seen_paths:
-                    raise ValueError("The integration package contains duplicate file paths.")
-                seen_paths.add(normalized_name)
+                    raise ValueError("The integration package contains an unsafe or non-portable file path.")
+                collision_key = normalized_name.casefold()
+                if collision_key in seen_paths:
+                    raise ValueError("The integration package contains duplicate or case-colliding file paths.")
+                seen_paths.add(collision_key)
                 file_type = stat.S_IFMT(info.external_attr >> 16)
                 allowed_types = {0, stat.S_IFREG, stat.S_IFDIR}
                 if file_type == stat.S_IFLNK or file_type not in allowed_types:
