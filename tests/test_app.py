@@ -2,6 +2,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import tempfile
 import unittest
 import zipfile
@@ -228,6 +230,148 @@ class ManagerUnitTests(unittest.TestCase):
             with patch.object(app, "DATA_DIR", Path(folder)):
                 with self.assertRaisesRegex(ValueError, "unsafe file path"):
                     app.install_extension_zip(encoded)
+
+
+    def test_remote_mcp_probe_performs_streamable_http_handshake_and_discovers_tools(self):
+        requests_seen = []
+
+        class FixtureHandler(BaseHTTPRequestHandler):
+            def log_message(self, _format, *_args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                message = json.loads(self.rfile.read(length).decode("utf-8"))
+                method = message.get("method")
+                requests_seen.append({
+                    "method": method,
+                    "params": message.get("params", {}),
+                    "headers": {key.casefold(): value for key, value in self.headers.items()},
+                })
+
+                if method == "initialize":
+                    result = {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "remote-fixture", "version": "1.0"},
+                    }
+                    body = json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Mcp-Session-Id", "fixture-session")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if method == "notifications/initialized":
+                    self.send_response(202)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+
+                if method == "tools/list":
+                    cursor = message.get("params", {}).get("cursor")
+                    if cursor == "next-page":
+                        result = {"tools": [{"name": "second", "description": "Second page"}]}
+                    else:
+                        result = {
+                            "tools": [{"name": "first", "description": "First page"}],
+                            "nextCursor": "next-page",
+                        }
+                    response = {"jsonrpc": "2.0", "id": message["id"], "result": result}
+                    body = ("event: message\\ndata: " + json.dumps(response) + "\\n\\n").encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                self.send_error(400, "Unexpected MCP method")
+
+            def do_DELETE(self):
+                self.send_response(405)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory(prefix="manager-http-probe-") as folder:
+                root = Path(folder)
+                config_path = root / "config.json"
+                server_record = {
+                    "id": "remote-fixture",
+                    "name": "Remote fixture",
+                    "transport": "http",
+                    "enabled": True,
+                    "url": f"http://127.0.0.1:{server.server_port}/mcp",
+                    "headers": {"Authorization": "Bearer test-token"},
+                    "tools": [],
+                    "disabled_tools": [],
+                }
+                with patch.multiple(
+                    app,
+                    DATA_DIR=root,
+                    CONFIG_PATH=config_path,
+                    USER_EXTENSIONS_DIR=root / "specialized_integrations",
+                ):
+                    app.save_config({
+                        "schema_version": 2,
+                        "servers": [server_record],
+                        "settings": {},
+                    })
+                    result = app.test_server("remote-fixture")
+                    saved = app.load_config()["servers"][0]
+
+            self.assertTrue(result["ok"])
+            self.assertFalse(result["tool_controls"])
+            self.assertEqual([tool["name"] for tool in result["tools"]], ["first", "second"])
+            self.assertEqual(saved["last_test_tool_count"], 2)
+            self.assertEqual([tool["name"] for tool in saved["tools"]], ["first", "second"])
+
+            self.assertEqual(
+                [item["method"] for item in requests_seen],
+                ["initialize", "notifications/initialized", "tools/list", "tools/list"],
+            )
+            self.assertEqual(requests_seen[0]["params"]["protocolVersion"], "2025-11-25")
+            for request in requests_seen:
+                self.assertEqual(request["headers"]["authorization"], "Bearer test-token")
+            for request in requests_seen[1:]:
+                self.assertEqual(request["headers"]["mcp-protocol-version"], "2025-11-25")
+                self.assertEqual(request["headers"]["mcp-session-id"], "fixture-session")
+            self.assertEqual(requests_seen[3]["params"]["cursor"], "next-page")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_remote_mcp_probe_rejects_non_json_rpc_endpoint(self):
+        class FixtureHandler(BaseHTTPRequestHandler):
+            def log_message(self, _format, *_args):
+                return
+
+            def do_POST(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                body = b"endpoint is reachable"
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            definition = {"url": f"http://127.0.0.1:{server.server_port}/mcp", "headers": {}}
+            with self.assertRaisesRegex(RuntimeError, "did not return a JSON-RPC response"):
+                app.MCPHTTPProbe(definition).run()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
 
 if __name__ == "__main__":
