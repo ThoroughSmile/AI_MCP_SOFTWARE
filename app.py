@@ -2571,7 +2571,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _error(self, exc: Exception) -> None:
         code = 404 if isinstance(exc, KeyError) else 400
-        message = str(exc).strip("'")
+        message = redact_sensitive_text(str(exc).strip("'"))
         log("ERROR", message)
         self._json(code, {"error": message})
 
