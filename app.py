@@ -531,6 +531,12 @@ def validate_server(payload: dict[str, Any], existing: dict[str, Any] | None = N
             parsed.port
         except ValueError as exc:
             raise ValueError("The MCP endpoint URL contains an invalid port.") from exc
+        if (
+            parsed.scheme == "http"
+            and parsed.hostname.casefold() not in {"localhost", "127.0.0.1", "::1"}
+            and headers
+        ):
+            raise ValueError("Remote MCP credentials and custom headers require HTTPS. Plain HTTP is only allowed with loopback endpoints.")
         record.update({
             "url": url,
             "headers": {str(k): str(v) for k, v in headers.items()},
