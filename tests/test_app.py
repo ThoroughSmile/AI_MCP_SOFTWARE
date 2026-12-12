@@ -96,6 +96,22 @@ class ManagerUnitTests(unittest.TestCase):
                     app.load_config()
             self.assertEqual(outside.read_text(encoding="utf-8"), original)
 
+    @unittest.skipIf(os.name == "nt", "Windows uses inherited account ACLs.")
+    def test_manager_storage_and_config_use_private_posix_permissions(self):
+        with tempfile.TemporaryDirectory(prefix="manager-private-permissions-") as folder:
+            root = Path(folder)
+            data = root / "manager-home"
+            with (
+                patch.object(app, "DATA_DIR", data),
+                patch.object(app, "CONFIG_PATH", data / "config.json"),
+                patch.object(app, "USER_EXTENSIONS_DIR", data / "specialized_integrations"),
+            ):
+                app.ensure_storage()
+                self.assertEqual(stat.S_IMODE(data.stat().st_mode) & 0o077, 0)
+                self.assertEqual(stat.S_IMODE((data / "specialized_integrations").stat().st_mode) & 0o077, 0)
+                self.assertEqual(stat.S_IMODE((data / "config.json").stat().st_mode) & 0o077, 0)
+                app.atomic_json_write(data / "config.json", app.DEFAULT_CONFIG)
+                self.assertEqual(stat.S_IMODE((data / "config.json").stat().st_mode) & 0o077, 0)
     def test_manager_storage_rejects_oversized_config_file(self):
         with tempfile.TemporaryDirectory(prefix="manager-config-large-") as folder:
             root = Path(folder)
