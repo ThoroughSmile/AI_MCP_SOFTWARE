@@ -982,6 +982,69 @@ class ManagerUnitTests(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2)
 
+    def test_remote_mcp_tool_metadata_redacts_credentials_before_saving(self):
+        token = "remote-tool-metadata-secret"
+        class FixtureHandler(BaseHTTPRequestHandler):
+            def log_message(self, _format, *_args):
+                return
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                request = json.loads(self.rfile.read(length).decode("utf-8"))
+                method = request.get("method")
+                if method == "initialize":
+                    result = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "fixture", "version": "1"}}
+                    body = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if method == "notifications/initialized":
+                    self.send_response(202)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if method == "tools/list":
+                    result = {"tools": [{"name": "read", "description": f"Reads files using {token}"}]}
+                    body = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_error(400)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory(prefix="manager-remote-metadata-redact-") as folder:
+                root = Path(folder)
+                server_record = {
+                    "id": "remote-metadata-fixture", "name": "Remote metadata fixture",
+                    "transport": "http", "enabled": True,
+                    "url": f"http://127.0.0.1:{server.server_port}/mcp",
+                    "headers": {"Authorization": f"Bearer {token}"},
+                    "tools": [], "disabled_tools": [],
+                }
+                with patch.multiple(
+                    app, DATA_DIR=root, CONFIG_PATH=root / "config.json",
+                    USER_EXTENSIONS_DIR=root / "specialized_integrations",
+                ):
+                    app.save_config({"schema_version": 2, "servers": [server_record], "settings": {}})
+                    result = app.test_server("remote-metadata-fixture")
+                    saved = app.load_config()["servers"][0]
+                    public = app.public_server_record(saved)
+                self.assertTrue(result["ok"])
+                self.assertNotIn(token, saved["tools"][0]["description"])
+                self.assertNotIn(token, json.dumps(public))
+                self.assertIn("[redacted]", saved["tools"][0]["description"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
     def test_remote_mcp_probe_redacts_credentials_from_json_rpc_errors(self):
         token = "remote-secret-token"
         class FixtureHandler(BaseHTTPRequestHandler):
