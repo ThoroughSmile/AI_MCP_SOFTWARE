@@ -39,7 +39,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 APP_NAME = "MCP Manager"
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.4.1"
 MCP_PROTOCOL_VERSION = "2025-11-25"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("MCP_MANAGER_PORT", "8766"))
