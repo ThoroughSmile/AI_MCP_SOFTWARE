@@ -32,3 +32,10 @@ The Memory page manages the same storage used by Unified MCP; it does not create
 ## Data and permissions
 
 MCP Manager does not copy project files or memory databases into its own configuration folder. It stores server definitions and connection settings locally. Remote servers and npm packages should only be added when their publishers and requested permissions are understood.
+
+
+## Security notes
+
+MCP Manager binds its dashboard to loopback only and validates the HTTP Host header and browser Origin on requests. Specialized integration packages can include executable Python backends. Those backends are loaded only when the corresponding integration action is invoked, but they run inside MCP Manager with the same operating-system permissions as the Manager process. They are **not sandboxed**; install executable integrations only from sources you trust. A separate restricted worker process or OS sandbox is a future hardening requirement.
+
+Integration ZIP uploads are limited by compressed and uncompressed size, entry count, path safety, duplicate paths, and unsupported/symbolic-link file types.
