@@ -739,6 +739,15 @@ class MCPProbe:
                         process.kill()
                         process.wait(timeout=1.5)
         finally:
+            for thread in (self.stdout_thread, self.stderr_thread):
+                if thread and thread.is_alive():
+                    thread.join(timeout=1.0)
+            for stream in (process.stdin, process.stdout, process.stderr):
+                try:
+                    if stream and not stream.closed:
+                        stream.close()
+                except OSError:
+                    pass
             self.proc = None
 
 
