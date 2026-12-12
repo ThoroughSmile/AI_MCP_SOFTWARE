@@ -1006,14 +1006,28 @@ class MCPHTTPProbe:
 
     def _redact_secrets(self, value: str) -> str:
         redacted = str(value)
-        for secret in self.headers.values():
-            secret_value = str(secret)
-            if not secret_value:
-                continue
-            redacted = redacted.replace(secret_value, "[redacted]")
-            parts = secret_value.split(None, 1)
-            if len(parts) == 2 and parts[1]:
-                redacted = redacted.replace(parts[1], "[redacted]")
+        secrets = [str(secret) for secret in self.headers.values() if str(secret)]
+        sensitive_key = re.compile(
+            r"(?:token|secret|password|credential|authorization|api[-_]?key|access[_-]?key|cookie|auth)",
+            re.IGNORECASE,
+        )
+        for key, values in parse_qs(urlparse(self.url).query, keep_blank_values=True).items():
+            if sensitive_key.search(key):
+                secrets.extend(secret for secret in values if secret)
+        expanded: set[str] = set()
+        for secret in secrets:
+            expanded.add(secret)
+            parts = secret.split()
+            if len(parts) > 1:
+                expanded.add(parts[-1])
+            for segment in re.split(r"[;,\\s]+", secret):
+                if segment:
+                    expanded.add(segment)
+                    if "=" in segment:
+                        expanded.add(segment.split("=", 1)[1])
+        for secret in sorted(expanded, key=len, reverse=True):
+            if secret:
+                redacted = redacted.replace(secret, "[redacted]")
         return redacted
 
     def _decode_messages(
