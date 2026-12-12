@@ -91,8 +91,9 @@ class ManagerUnitTests(unittest.TestCase):
             ):
                 app.ensure_storage()
             raw = (data / "config.json").read_bytes()
-            self.assertTrue(raw.endswith(b"\\n"))
-            self.assertFalse(raw.endswith(b"\\\\n"))
+            self.assertTrue(raw.endswith(b"\n"))
+            self.assertFalse(raw.endswith(b"\\n"))
+
     def test_manager_storage_rejects_non_regular_config_path(self):
         with tempfile.TemporaryDirectory(prefix="manager-config-directory-") as folder:
             root = Path(folder)
