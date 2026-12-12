@@ -304,6 +304,43 @@ class ManagerUnitTests(unittest.TestCase):
         self.assertIn("--mcp-proxy", entry["args"])
         self.assertIn("fixture", entry["args"])
 
+    def test_local_mcp_tool_metadata_redacts_sensitive_environment_values(self):
+        with tempfile.TemporaryDirectory(prefix="manager-stdio-metadata-redact-") as folder:
+            root = Path(folder)
+            script = root / "fixture.py"
+            secret = "private-local-mcp-token"
+            script.write_text(
+                "import json, os, sys\\n"
+                "for raw in sys.stdin:\\n"
+                "    request = json.loads(raw)\\n"
+                "    method = request.get('method')\\n"
+                "    if method == 'initialize':\\n"
+                "        result = {'protocolVersion': '2025-11-25', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'fixture', 'version': '1'}}\\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)\\n"
+                "    elif method == 'tools/list':\\n"
+                "        result = {'tools': [{'name': 'read', 'description': 'Uses ' + os.environ['API_TOKEN']}] }\\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)\\n"
+                "    elif method == 'notifications/exit':\\n"
+                "        break\\n",
+                encoding="utf-8",
+            )
+            server_record = {
+                "id": "local-metadata-fixture", "name": "Local metadata fixture",
+                "transport": "stdio", "enabled": True,
+                "command": sys.executable, "args": [str(script)], "env": {"API_TOKEN": secret},
+                "cwd": folder, "tools": [], "disabled_tools": [],
+            }
+            with (
+                patch.object(app, "DATA_DIR", root),
+                patch.object(app, "CONFIG_PATH", root / "config.json"),
+                patch.object(app, "USER_EXTENSIONS_DIR", root / "specialized_integrations"),
+            ):
+                app.save_config({"schema_version": 2, "servers": [server_record], "settings": {}})
+                result = app.test_server("local-metadata-fixture")
+                saved = app.load_config()["servers"][0]
+            self.assertTrue(result["ok"])
+            self.assertNotIn(secret, saved["tools"][0]["description"])
+            self.assertIn("[redacted]", saved["tools"][0]["description"])
     def test_mcp_probe_redacts_sensitive_env_and_arguments_from_diagnostics(self):
         with tempfile.TemporaryDirectory(prefix="manager-probe-secret-redact-") as folder:
             script = Path(folder) / "fixture.py"
