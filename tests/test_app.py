@@ -1,5 +1,6 @@
 import json
 import os
+import queue
 import subprocess
 import sys
 import threading
@@ -218,7 +219,7 @@ class ManagerUnitTests(unittest.TestCase):
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, encoding="utf-8", env=env,
             )
-            output_queue = __import__("queue").Queue()
+            output_queue = queue.Queue()
 
             def collect_stdout():
                 assert process.stdout
@@ -236,7 +237,7 @@ class ManagerUnitTests(unittest.TestCase):
             def receive():
                 try:
                     return json.loads(output_queue.get(timeout=5))
-                except __import__("queue").Empty:
+                except queue.Empty:
                     self.fail("Timed out waiting for an MCP proxy response.")
 
             try:
