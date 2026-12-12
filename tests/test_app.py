@@ -65,6 +65,34 @@ class ManagerUnitTests(unittest.TestCase):
                     app.load_config()
             self.assertEqual(outside.read_text(encoding="utf-8"), original)
 
+    def test_manager_storage_rejects_oversized_config_file(self):
+        with tempfile.TemporaryDirectory(prefix="manager-config-large-") as folder:
+            root = Path(folder)
+            data = root / "data"
+            data.mkdir()
+            config_path = data / "config.json"
+            config_path.write_text(" " * (4 * 1024 * 1024 + 1), encoding="utf-8")
+            with (
+                patch.object(app, "DATA_DIR", data),
+                patch.object(app, "CONFIG_PATH", config_path),
+                patch.object(app, "USER_EXTENSIONS_DIR", data / "specialized_integrations"),
+            ):
+                with self.assertRaisesRegex(ValueError, "exceeds the 4 MB size limit"):
+                    app.load_config()
+
+    def test_manager_storage_initializes_config_with_a_real_newline(self):
+        with tempfile.TemporaryDirectory(prefix="manager-config-initialize-") as folder:
+            root = Path(folder)
+            data = root / "data"
+            with (
+                patch.object(app, "DATA_DIR", data),
+                patch.object(app, "CONFIG_PATH", data / "config.json"),
+                patch.object(app, "USER_EXTENSIONS_DIR", data / "specialized_integrations"),
+            ):
+                app.ensure_storage()
+            raw = (data / "config.json").read_bytes()
+            self.assertTrue(raw.endswith(b"\\n"))
+            self.assertFalse(raw.endswith(b"\\\\n"))
     def test_manager_storage_rejects_non_regular_config_path(self):
         with tempfile.TemporaryDirectory(prefix="manager-config-directory-") as folder:
             root = Path(folder)
