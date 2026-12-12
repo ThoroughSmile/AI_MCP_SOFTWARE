@@ -106,21 +106,20 @@ def redact_sensitive_text(value: Any) -> str:
     """Mask common credential formats before diagnostic text reaches the dashboard."""
     message = str(value)
     patterns = (
-        (r"(?i)\\bBearer\\s+[^\\s\\\"',;]+", "Bearer [REDACTED]"),
+        (r"(?i)\bBearer\s+[^\s\"',;]+", "Bearer [REDACTED]"),
         (
-            r"(?i)\\b(authorization|proxy-authorization|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|passwd|secret)(\\s*[:=]\\s*)(?:Bearer\\s+)?(?:\\\"[^\\\"]*\\\"|'[^']*'|[^\\s,;&}]+)",
-            r"\\1\\2[REDACTED]",
+            r"(?i)\b(authorization|proxy-authorization|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|passwd|secret)(\s*[:=]\s*)(?:Bearer\s+)?(?:\"[^\"]*\"|'[^']*'|[^\s,;&}]+)",
+            r"\1\2[REDACTED]",
         ),
-        (r"(?i)(https?://)[^/\\s:@]+:[^@\\s/]+@", r"\\1[REDACTED]@"),
+        (r"(?i)(https?://)[^/\s:@]+:[^@\s/]+@", r"\1[REDACTED]@"),
         (
-            r"(?i)(--(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|secret)(?:=|\\s+))[^\\s]+",
-            r"\\1[REDACTED]",
+            r"(?i)(--(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|secret)(?:=|\s+))[^\s]+",
+            r"\1[REDACTED]",
         ),
     )
     for pattern, replacement in patterns:
         message = re.sub(pattern, replacement, message)
     return message
-
 
 def log(level: str, message: str) -> None:
     with LOG_LOCK:
