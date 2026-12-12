@@ -187,6 +187,37 @@ class ManagerUnitTests(unittest.TestCase):
                 preserved = json.loads(lmstudio_path.read_text(encoding="utf-8"))
                 self.assertEqual(preserved["mcpServers"]["Fixture"]["args"], ["manually-edited.js"])
 
+    def test_unified_workspace_root_is_persisted_for_unrestricted_mode(self):
+        with tempfile.TemporaryDirectory(prefix="manager-unified-") as folder:
+            project = Path(folder) / "Unified"
+            project.mkdir()
+            (project / "package.json").write_text(
+                json.dumps({"name": "unified-local-ai-mcp"}), encoding="utf-8"
+            )
+            (project / "server.mjs").write_text("// test fixture", encoding="utf-8")
+            workspace = Path(folder) / "Workspace"
+            workspace.mkdir()
+            data = Path(folder) / "data"
+            server = {
+                "id": "unified", "transport": "stdio",
+                "command": "node", "args": ["server.mjs"], "cwd": str(project),
+                "env": {"UNIFIED_MCP_DATA_DIR": str(data), "WORKSPACE_ROOT": str(project)},
+            }
+            result = app.set_unified_workspace_settings(server, {
+                "workspace_root": str(workspace),
+                "access_mode": "unrestricted",
+                "permission_mode": "safe",
+                "max_read_lines": 750,
+            })
+            saved = json.loads((data / "workspace-settings.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["workspaceRoot"], str(workspace.resolve()))
+            self.assertIsNone(saved["allowedRoot"])
+            self.assertEqual(result["workspace_root"], str(workspace.resolve()))
+            self.assertEqual(server["env"]["WORKSPACE_ROOT"], str(workspace.resolve()))
+            current = app.read_unified_workspace_settings(server)
+            self.assertEqual(current["workspace_root"], str(workspace.resolve()))
+            self.assertEqual(current["settings"]["maxReadLines"], 750)
+
     def test_extension_archive_rejects_path_traversal(self):
         with tempfile.TemporaryDirectory(prefix="manager-zip-") as folder:
             archive_path = Path(folder) / "unsafe.zip"
