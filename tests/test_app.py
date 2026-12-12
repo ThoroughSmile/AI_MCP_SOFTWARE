@@ -310,18 +310,18 @@ class ManagerUnitTests(unittest.TestCase):
             script = root / "fixture.py"
             secret = "private-local-mcp-token"
             script.write_text(
-                "import json, os, sys\\n"
-                "for raw in sys.stdin:\\n"
-                "    request = json.loads(raw)\\n"
-                "    method = request.get('method')\\n"
-                "    if method == 'initialize':\\n"
-                "        result = {'protocolVersion': '2025-11-25', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'fixture', 'version': '1'}}\\n"
-                "        print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)\\n"
-                "    elif method == 'tools/list':\\n"
-                "        result = {'tools': [{'name': 'read', 'description': 'Uses ' + os.environ['API_TOKEN']}] }\\n"
-                "        print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)\\n"
-                "    elif method == 'notifications/exit':\\n"
-                "        break\\n",
+                "import json, os, sys\n"
+                "for raw in sys.stdin:\n"
+                "    request = json.loads(raw)\n"
+                "    method = request.get('method')\n"
+                "    if method == 'initialize':\n"
+                "        result = {'protocolVersion': '2025-11-25', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'fixture', 'version': '1'}}\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)\n"
+                "    elif method == 'tools/list':\n"
+                "        result = {'tools': [{'name': 'read', 'description': 'Uses ' + os.environ['API_TOKEN']}] }\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)\n"
+                "    elif method == 'notifications/exit':\n"
+                "        break\n",
                 encoding="utf-8",
             )
             server_record = {
@@ -347,11 +347,11 @@ class ManagerUnitTests(unittest.TestCase):
             env_secret = "private-env-access-token"
             arg_secret = "private-cli-api-key"
             script.write_text(
-                "import os, sys\\n"
-                "print(os.environ['API_ACCESS_TOKEN'], file=sys.stderr, flush=True)\\n"
-                "print(sys.argv[2], file=sys.stderr, flush=True)\\n"
-                "print(os.environ['API_ACCESS_TOKEN'], flush=True)\\n"
-                "sys.exit(1)\\n",
+                "import os, sys\n"
+                "print(os.environ['API_ACCESS_TOKEN'], file=sys.stderr, flush=True)\n"
+                "print(sys.argv[2], file=sys.stderr, flush=True)\n"
+                "print(os.environ['API_ACCESS_TOKEN'], flush=True)\n"
+                "sys.exit(1)\n",
                 encoding="utf-8",
             )
             probe = app.MCPProbe({
