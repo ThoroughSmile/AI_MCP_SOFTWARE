@@ -751,32 +751,210 @@ class MCPProbe:
             self.proc = None
 
 
+
+class MCPHTTPProbe:
+    """Temporary Streamable HTTP MCP client used to verify and discover remote tools."""
+
+    MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+
+    def __init__(self, definition: dict[str, Any]):
+        self.definition = definition
+        self.url = str(definition.get("url", "")).strip()
+        self.headers = {
+            str(key): str(value)
+            for key, value in (definition.get("headers") or {}).items()
+        }
+        self.session_id: str | None = None
+        self.protocol_version = MCP_PROTOCOL_VERSION
+
+    def _decode_messages(
+        self,
+        body: bytes,
+        content_type: str,
+        request_id: int,
+    ) -> dict[str, Any]:
+        try:
+            text_body = body.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise RuntimeError("The remote MCP returned a response that was not valid UTF-8.") from exc
+
+        candidates: list[Any] = []
+        if "text/event-stream" in content_type.casefold():
+            event_data: list[str] = []
+            for line in text_body.splitlines() + [""]:
+                if line.startswith("data:"):
+                    event_data.append(line[5:].lstrip())
+                elif not line and event_data:
+                    payload = "\n".join(event_data)
+                    event_data.clear()
+                    if payload and payload != "[DONE]":
+                        try:
+                            candidates.append(json.loads(payload))
+                        except json.JSONDecodeError as exc:
+                            raise RuntimeError("The remote MCP sent invalid JSON in its event stream.") from exc
+        else:
+            try:
+                candidates.append(json.loads(text_body))
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(
+                    "The remote endpoint did not return a JSON-RPC response. "
+                    "Check that the address is a Streamable HTTP MCP endpoint."
+                ) from exc
+
+        for candidate in candidates:
+            items = candidate if isinstance(candidate, list) else [candidate]
+            for item in items:
+                if isinstance(item, dict) and item.get("id") == request_id:
+                    if item.get("jsonrpc") != "2.0":
+                        raise RuntimeError("The remote MCP returned an invalid JSON-RPC response.")
+                    if "error" in item:
+                        error = item.get("error")
+                        if isinstance(error, dict):
+                            code = error.get("code")
+                            message = str(error.get("message", "Unknown MCP error"))
+                            detail = f"JSON-RPC error {code}: {message}" if code is not None else message
+                        else:
+                            detail = str(error)
+                        raise RuntimeError(f"Remote MCP request failed: {detail}")
+                    result = item.get("result")
+                    if not isinstance(result, dict):
+                        raise RuntimeError("The remote MCP returned an invalid result object.")
+                    return result
+
+        raise RuntimeError(
+            f"The remote MCP response did not contain the expected JSON-RPC response (id {request_id})."
+        )
+
+    def _post(
+        self,
+        message: dict[str, Any],
+        request_id: int | None,
+        *,
+        initialize: bool = False,
+    ) -> tuple[dict[str, Any] | None, Any]:
+        headers = dict(self.headers)
+        headers.update({
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+            "User-Agent": f"{APP_NAME}/{APP_VERSION}",
+        })
+        if not initialize:
+            headers["MCP-Protocol-Version"] = self.protocol_version
+            if self.session_id:
+                headers["MCP-Session-Id"] = self.session_id
+
+        request = Request(
+            self.url,
+            data=json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urlopen(request, timeout=12) as response:
+                status = response.status
+                body = response.read(self.MAX_RESPONSE_BYTES + 1)
+                response_headers = response.headers
+        except HTTPError as exc:
+            try:
+                detail = exc.read(1200).decode("utf-8", errors="replace").strip()
+            except Exception:
+                detail = ""
+            suffix = f" Response: {detail[:800]}" if detail else ""
+            raise RuntimeError(f"Remote MCP returned HTTP {exc.code}.{suffix}") from exc
+        except (URLError, TimeoutError, OSError) as exc:
+            raise RuntimeError(f"Could not complete an MCP request to the remote endpoint: {exc}") from exc
+
+        if len(body) > self.MAX_RESPONSE_BYTES:
+            raise RuntimeError("The remote MCP response exceeded the 2 MB safety limit.")
+        if status < 200 or status >= 300:
+            raise RuntimeError(f"Remote MCP returned unexpected HTTP status {status}.")
+
+        if request_id is None:
+            if body.strip():
+                # A notification should not produce a JSON-RPC response.
+                raise RuntimeError("The remote MCP returned a body for notifications/initialized.")
+            return None, response_headers
+
+        content_type = response_headers.get("Content-Type", "")
+        result = self._decode_messages(body, content_type, request_id)
+        return result, response_headers
+
+    def _request(self, request_id: int, method: str, params: dict[str, Any] | None = None) -> tuple[dict[str, Any], Any]:
+        message: dict[str, Any] = {"jsonrpc": "2.0", "id": request_id, "method": method}
+        if params is not None:
+            message["params"] = params
+        result, headers = self._post(message, request_id, initialize=(method == "initialize"))
+        assert isinstance(result, dict)
+        return result, headers
+
+    def run(self) -> list[dict[str, Any]]:
+        if not self.url:
+            raise ValueError("No remote MCP URL is configured.")
+
+        discovered: list[dict[str, Any]] = []
+        try:
+            initialized, response_headers = self._request(1, "initialize", {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "mcp-manager-test", "version": APP_VERSION},
+            })
+            negotiated = str(initialized.get("protocolVersion", "")).strip()
+            if not negotiated:
+                raise RuntimeError("The remote MCP initialize response did not include a protocolVersion.")
+            self.protocol_version = negotiated
+            self.session_id = response_headers.get("Mcp-Session-Id")
+
+            self._post(
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                None,
+            )
+
+            cursor: str | None = None
+            seen_cursors: set[str] = set()
+            for request_id in range(2, 102):
+                params = {"cursor": cursor} if cursor else {}
+                result, _ = self._request(request_id, "tools/list", params)
+                page = result.get("tools", [])
+                if not isinstance(page, list):
+                    raise RuntimeError("The remote MCP returned an invalid tools/list response: 'tools' must be an array.")
+                discovered.extend(tool for tool in page if isinstance(tool, dict))
+                next_cursor = result.get("nextCursor")
+                if not next_cursor:
+                    return discovered
+                cursor = str(next_cursor)
+                if cursor in seen_cursors:
+                    raise RuntimeError("The remote MCP repeated a tools/list cursor; discovery stopped to prevent an infinite loop.")
+                seen_cursors.add(cursor)
+
+            raise RuntimeError("The remote MCP returned too many tools/list pages; discovery stopped after 100 pages.")
+        finally:
+            self._close_session()
+
+    def _close_session(self) -> None:
+        if not self.session_id:
+            return
+        headers = dict(self.headers)
+        headers.update({
+            "MCP-Protocol-Version": self.protocol_version,
+            "MCP-Session-Id": self.session_id,
+            "User-Agent": f"{APP_NAME}/{APP_VERSION}",
+        })
+        request = Request(self.url, headers=headers, method="DELETE")
+        try:
+            with urlopen(request, timeout=2):
+                pass
+        except (HTTPError, URLError, TimeoutError, OSError):
+            # Session termination is best-effort; some MCP servers do not support DELETE.
+            pass
+
+
 def test_server(server_id: str) -> dict[str, Any]:
     config = load_config()
     server = next((s for s in config["servers"] if s.get("id") == server_id), None)
     if not server:
         raise KeyError("MCP server not found.")
-    if server.get("transport") == "http":
-        headers = {str(k): str(v) for k, v in (server.get("headers") or {}).items()}
-        req = Request(server["url"], headers={**headers, "User-Agent": f"{APP_NAME}/{APP_VERSION}"}, method="GET")
-        try:
-            with urlopen(req, timeout=8) as response:
-                message = "The remote server responded. LM Studio manages its tool selection."
-        except HTTPError as exc:
-            if exc.code in {401, 403, 404, 405, 406}:
-                message = "The remote server is responding. LM Studio will complete the MCP connection."
-            else:
-                raise RuntimeError(f"Remote endpoint returned HTTP {exc.code}.") from exc
-        except (URLError, TimeoutError, OSError) as exc:
-            raise RuntimeError(f"Could not reach the remote endpoint: {exc}") from exc
-        config = load_config()
-        for item in config["servers"]:
-            if item.get("id") == server_id:
-                item["last_tested"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                break
-        save_config(config)
-        return {"ok": True, "message": message, "tools": [], "tool_controls": False}
-    raw_tools = MCPProbe(server).run()
+    remote = server.get("transport") == "http"
+    raw_tools = MCPHTTPProbe(server).run() if remote else MCPProbe(server).run()
     tools = []
     for tool in raw_tools:
         if isinstance(tool, dict) and str(tool.get("name", "")).strip():
@@ -787,12 +965,15 @@ def test_server(server_id: str) -> dict[str, Any]:
             item["last_tested"] = time.strftime("%Y-%m-%d %H:%M:%S")
             item["last_test_tool_count"] = len(tools)
             item["tools"] = tools
-            # Keep disabled entries only for tools that still exist.
-            known = {tool["name"] for tool in tools}
-            item["disabled_tools"] = [name for name in item.get("disabled_tools", []) if name in known]
+            if not remote:
+                # Keep disabled entries only for tools that still exist.
+                known = {tool["name"] for tool in tools}
+                item["disabled_tools"] = [name for name in item.get("disabled_tools", []) if name in known]
             break
     save_config(config)
     log("INFO", f"Discovered {len(tools)} tool(s) for '{server['name']}'.")
+    if remote:
+        return {"ok": True, "message": f"Verified remote MCP and found {len(tools)} available tool(s). LM Studio still manages remote tool selection.", "tools": tools, "tool_controls": False}
     return {"ok": True, "message": f"Found {len(tools)} available tool(s).", "tools": tools, "tool_controls": True}
 
 
@@ -2048,13 +2229,15 @@ function renderServerDetail(){
  const tools=s.tools||[],disabled=new Set(s.disabled_tools||[]);
  let toolsHtml='';
  if(s.transport==='http'){
-  toolsHtml=`<div class="notice">LM Studio manages tool selection for remote MCPs. Open the LM Studio chat tools panel to choose which tools are available.</div>`;
+  toolsHtml=tools.length
+   ?`<div class="notice">Remote tools are listed here for inspection. LM Studio manages which remote tools are enabled.</div><div class="tool-list">${tools.map(t=>`<div class="tool"><div class="tool-info"><strong>${esc(t.name)}</strong><p>${esc(t.description||'No description provided.')}</p></div></div>`).join('')}</div>`
+   :`<div class="empty"><h3>Check this remote MCP</h3><p>MCP Manager can initialize the remote MCP connection and list its available tools. It will not execute any tools.</p><button class="btn primary" onclick="discoverTools('${esc(s.id)}')">Check remote MCP</button></div>`;
  }else if(!tools.length){
   toolsHtml=`<div class="empty"><h3>Find this MCP’s tools</h3><p>MCP Manager can check which tools this server provides.</p><button class="btn primary" onclick="discoverTools('${esc(s.id)}')">Discover tools</button></div>`;
  }else{
   toolsHtml=`<div class="tool-list">${tools.map(t=>`<div class="tool"><div class="tool-info"><strong>${esc(t.name)}</strong><p>${esc(t.description||'No description provided.')}</p></div><label class="switch" title="Show or hide this tool in LM Studio"><input type="checkbox" ${disabled.has(t.name)?'':'checked'} onchange="toggleTool('${esc(s.id)}','${esc(t.name)}',this.checked,this)" aria-label="Enable ${esc(t.name)}"><span class="switch-ui"></span></label></div>`).join('')}</div>`;
  }
- $('serverDetail').innerHTML=`<div class="panel"><div class="row"><button class="btn small" onclick="backToServers()">← All MCPs</button><span class="spacer"></span>${serverStatus(s)}</div><div class="section-head"><div><h2>${esc(s.name)}</h2><p>${s.transport==='http'?'Remote MCP':'Local MCP'}</p></div><label class="switch"><span>Available in LM Studio</span><input type="checkbox" ${s.enabled!==false?'checked':''} onchange="toggleServer('${esc(s.id)}',this.checked,this)"><span class="switch-ui"></span></label></div><div class="row"><span class="muted" style="font-size:12px">${s.registered?'Connected to LM Studio':'Not connected to LM Studio'}</span><span class="spacer"></span><button class="btn small" onclick="discoverTools('${esc(s.id)}')" ${s.transport==='http'?'disabled':''}>Refresh tools</button><button class="btn small danger" onclick="deleteServerById('${esc(s.id)}')">Remove MCP</button></div></div>${workspaceHtml}<div class="panel"><div class="section-head" style="margin-top:0"><div><h2>Available tools</h2><p>${s.transport==='http'?'Choose remote tools in LM Studio.':'Switch off any tool you do not want this MCP to provide.'}</p></div></div>${toolsHtml}</div><div class="panel"><h2>Tool approvals</h2><p>LM Studio manages tool approvals. When it asks, choose <b>Allow once</b> or <b>Always allow</b>. Saved choices are managed in LM Studio under <b>App Settings → Tools &amp; Integrations</b>.</p><div class="row" style="margin-top:12px"><button class="btn small" onclick="openLmStudio()">Open LM Studio</button></div></div>`;
+ $('serverDetail').innerHTML=`<div class="panel"><div class="row"><button class="btn small" onclick="backToServers()">← All MCPs</button><span class="spacer"></span>${serverStatus(s)}</div><div class="section-head"><div><h2>${esc(s.name)}</h2><p>${s.transport==='http'?'Remote MCP':'Local MCP'}</p></div><label class="switch"><span>Available in LM Studio</span><input type="checkbox" ${s.enabled!==false?'checked':''} onchange="toggleServer('${esc(s.id)}',this.checked,this)"><span class="switch-ui"></span></label></div><div class="row"><span class="muted" style="font-size:12px">${s.registered?'Connected to LM Studio':'Not connected to LM Studio'}</span><span class="spacer"></span><button class="btn small" onclick="discoverTools('${esc(s.id)}')">Refresh tools</button><button class="btn small danger" onclick="deleteServerById('${esc(s.id)}')">Remove MCP</button></div></div>${workspaceHtml}<div class="panel"><div class="section-head" style="margin-top:0"><div><h2>Available tools</h2><p>${s.transport==='http'?'Inspect the remote tool list; LM Studio manages selection.':'Switch off any tool you do not want this MCP to provide.'}</p></div></div>${toolsHtml}</div><div class="panel"><h2>Tool approvals</h2><p>LM Studio manages tool approvals. When it asks, choose <b>Allow once</b> or <b>Always allow</b>. Saved choices are managed in LM Studio under <b>App Settings → Tools &amp; Integrations</b>.</p><div class="row" style="margin-top:12px"><button class="btn small" onclick="openLmStudio()">Open LM Studio</button></div></div>`;
 }
 async function pickWorkspaceFolder(id){
  try{const result=await api('/api/pick-workspace-folder',{method:'POST',body:'{}'});if(!result.cancelled)$('workspaceRoot_'+id).value=result.folder}catch(e){toast(e.message,true)}
