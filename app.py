@@ -2097,7 +2097,11 @@ def unified_memory_location(server: dict[str, Any]) -> tuple[Path, Path, dict[st
         return None
     project_dir, _settings_path, env = location
     store_path = project_dir / "memory-store.mjs"
-    if not store_path.is_file():
+    try:
+        store_info = store_path.lstat()
+    except OSError:
+        return None
+    if stat.S_ISLNK(store_info.st_mode) or not stat.S_ISREG(store_info.st_mode):
         return None
     return project_dir, store_path, env
 
