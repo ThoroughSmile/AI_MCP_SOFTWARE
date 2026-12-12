@@ -541,6 +541,51 @@ class ManagerUnitTests(unittest.TestCase):
             self.assertEqual(current["workspace_root"], str(workspace.resolve()))
             self.assertEqual(current["settings"]["maxReadLines"], 750)
 
+    def test_unified_workspace_controls_reject_symlinked_settings_directory(self):
+        with tempfile.TemporaryDirectory(prefix="manager-unified-settings-dir-link-") as folder:
+            root = Path(folder)
+            project = root / "Unified"
+            project.mkdir()
+            (project / "package.json").write_text(
+                json.dumps({"name": "unified-local-ai-mcp"}), encoding="utf-8"
+            )
+            (project / "server.mjs").write_text("// test fixture", encoding="utf-8")
+            data = root / "data"
+            outside = root / "outside"
+            outside.mkdir()
+            external_settings = outside / "workspace-settings.json"
+            original = json.dumps({
+                "schemaVersion": 2,
+                "accessMode": "unrestricted",
+                "workspaceRoot": str(outside),
+                "allowedRoot": None,
+                "permissionMode": "operator",
+                "maxReadLines": 500,
+                "maxReadChars": 32000,
+            })
+            external_settings.write_text(original, encoding="utf-8")
+            try:
+                data.symlink_to(outside, target_is_directory=True)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) in {5, 1314} or getattr(exc, "errno", None) in {1, 13, 95}:
+                    self.skipTest("This environment does not permit creating directory symlinks.")
+                raise
+            server = {
+                "id": "unified", "transport": "stdio",
+                "command": "node", "args": ["server.mjs"], "cwd": str(project),
+                "env": {"UNIFIED_MCP_DATA_DIR": str(data), "WORKSPACE_ROOT": str(project)},
+            }
+            with self.assertRaisesRegex(ValueError, "settings directory must be a real directory"):
+                app.set_unified_workspace_settings(server, {
+                    "workspace_root": str(project),
+                    "access_mode": "restricted",
+                    "permission_mode": "safe",
+                    "max_read_lines": 500,
+                })
+            with self.assertRaisesRegex(ValueError, "settings directory must be a real directory"):
+                app.set_unified_workspace_permission(server, "operator")
+            self.assertEqual(external_settings.read_text(encoding="utf-8"), original)
+
     def test_unified_memory_bridge_rejects_symlinked_store_module(self):
         with tempfile.TemporaryDirectory(prefix="manager-unified-store-link-") as folder:
             root = Path(folder)
