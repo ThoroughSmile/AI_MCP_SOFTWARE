@@ -328,6 +328,16 @@ def extension_directories() -> list[Path]:
     return [LOCAL_EXTENSIONS_DIR, USER_EXTENSIONS_DIR]
 
 
+def ensure_real_extension_root() -> None:
+    try:
+        root_info = USER_EXTENSIONS_DIR.lstat()
+    except FileNotFoundError:
+        USER_EXTENSIONS_DIR.mkdir(parents=True, exist_ok=True)
+        root_info = USER_EXTENSIONS_DIR.lstat()
+    if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+        raise ValueError("The specialized integration install directory must be a real directory, not a symbolic link.")
+
+
 def safe_extension_file(folder: Path, relative_path: Path | None) -> Path | None:
     """Return a referenced regular file only when no package path component is a symlink."""
     if relative_path is None:
@@ -1266,6 +1276,7 @@ def run_plugin_action(integration_id: str, action: str, payload: dict[str, Any],
 
 
 def install_extension_zip(encoded: str) -> dict[str, Any]:
+    ensure_real_extension_root()
     try:
         raw = base64.b64decode(encoded, validate=True)
     except Exception as exc:
