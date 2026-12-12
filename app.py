@@ -1515,6 +1515,17 @@ def read_unified_workspace_settings(server: dict[str, Any]) -> dict[str, Any] | 
             raise ValueError(f"Unified MCP {key} must be between {minimum:,} and {maximum:,}.")
         settings[key] = int(numeric)
 
+    raw_workspace_root = settings.get("workspaceRoot")
+    if raw_workspace_root is None:
+        raw_workspace_root = settings.get("allowedRoot") if access_mode == "restricted" else fallback_root
+    workspace_root = Path(str(raw_workspace_root or fallback_root)).expanduser()
+    if not workspace_root.is_absolute():
+        workspace_root = project_dir / workspace_root
+    workspace_root = Path(os.path.abspath(workspace_root))
+    if not workspace_root.is_dir():
+        raise ValueError("The configured default workspace folder does not exist or is not a directory.")
+    settings["workspaceRoot"] = str(workspace_root)
+
     allowed_root_display = None
     if access_mode == "restricted":
         raw_allowed_root = settings.get("allowedRoot")
@@ -1532,7 +1543,7 @@ def read_unified_workspace_settings(server: dict[str, Any]) -> dict[str, Any] | 
     else:
         settings["allowedRoot"] = None
 
-    workspace_root_display = allowed_root_display or str(fallback_root.resolve() if fallback_root.exists() else fallback_root)
+    workspace_root_display = allowed_root_display or str(workspace_root.resolve())
     return {
         "settings_path": settings_path,
         "settings": settings,
@@ -1611,7 +1622,7 @@ def set_unified_workspace_settings(server: dict[str, Any], payload: dict[str, An
         current = {
             "settings": {
                 "schemaVersion": 2, "accessMode": "restricted",
-                "allowedRoot": fallback_root, "permissionMode": "safe",
+                "workspaceRoot": fallback_root, "allowedRoot": fallback_root, "permissionMode": "safe",
                 "maxReadLines": 500, "maxReadChars": 32000,
             },
             "exists": settings_path.is_file(),
@@ -1647,6 +1658,7 @@ def set_unified_workspace_settings(server: dict[str, Any], payload: dict[str, An
     settings = dict(current["settings"])
     settings["schemaVersion"] = 2
     settings["accessMode"] = access_mode
+    settings["workspaceRoot"] = str(root_path)
     settings["allowedRoot"] = str(root_path) if access_mode == "restricted" else None
     settings["permissionMode"] = permission_mode
     settings["maxReadLines"] = int(read_lines_number)
