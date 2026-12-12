@@ -407,7 +407,7 @@ class ManagerUnitTests(unittest.TestCase):
         for value in ("folder/NUL.txt", "folder/COM1.py", "folder/file.txt:stream", "folder/trailing./x", "folder/bad?.txt"):
             with self.subTest(value=value):
                 self.assertIsNone(app.safe_relative_path(value))
-        self.assertEqual(str(app.safe_relative_path("dashboard/index.html")), "dashboard/index.html")
+        self.assertEqual(app.safe_relative_path("dashboard/index.html").as_posix(), "dashboard/index.html")
 
     def test_extension_archive_rejects_case_colliding_paths(self):
         with tempfile.TemporaryDirectory(prefix="manager-zip-case-") as folder:
