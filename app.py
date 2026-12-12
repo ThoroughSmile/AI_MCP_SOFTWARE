@@ -728,6 +728,42 @@ class MCPProbe:
         self.stdout_thread: threading.Thread | None = None
         self.stderr_thread: threading.Thread | None = None
 
+    def _redact_diagnostic_text(self, value: str) -> str:
+        sensitive_key = re.compile(
+            r"(?:token|secret|password|credential|authorization|api[-_]?key|access[_-]?key|cookie|auth)",
+            re.IGNORECASE,
+        )
+        secrets: set[str] = set()
+        env = self.definition.get("env", {})
+        if isinstance(env, dict):
+            for key, raw_value in env.items():
+                if sensitive_key.search(str(key)):
+                    secret = str(raw_value)
+                    if secret:
+                        secrets.add(secret)
+                        if secret.split():
+                            secrets.add(secret.split()[-1])
+        args = [str(item) for item in (self.definition.get("args") or [])]
+        for index, argument in enumerate(args):
+            key, separator, inline_value = argument.partition("=")
+            if sensitive_key.search(key):
+                secret = inline_value if separator else (args[index + 1] if index + 1 < len(args) else "")
+                if secret:
+                    secrets.add(secret)
+                    if secret.split():
+                        secrets.add(secret.split()[-1])
+            header_value = re.search(
+                r"(?:authorization|cookie|token|api[-_]?key)\s*[:=]\s*(?:Bearer\s+)?([^\s,;]+)",
+                argument,
+                re.IGNORECASE,
+            )
+            if header_value:
+                secrets.add(header_value.group(1))
+        redacted = str(value)
+        for secret in sorted(secrets, key=len, reverse=True):
+            redacted = redacted.replace(secret, "[redacted]")
+        return redacted
+
     def _stdout(self) -> None:
         assert self.proc and self.proc.stdout
         for line in iter(self.proc.stdout.readline, ""):
@@ -742,7 +778,7 @@ class MCPProbe:
                     self.stdout_noise.append(raw[:300])
             except json.JSONDecodeError:
                 self.stdout_noise.append(raw[:300])
-                log("WARNING", f"MCP test wrote non-protocol text to stdout: {raw[:200]}")
+                log("WARNING", f"MCP test wrote non-protocol text to stdout: {self._redact_diagnostic_text(raw[:200])}")
 
     def _stderr(self) -> None:
         assert self.proc and self.proc.stderr
@@ -758,8 +794,8 @@ class MCPProbe:
                 if thread:
                     thread.join(timeout=0.5)
         sections = []
-        stderr_lines = list(self.stderr)[-15:]
-        stdout_lines = list(self.stdout_noise)[-10:]
+        stderr_lines = [self._redact_diagnostic_text(line) for line in list(self.stderr)[-15:]]
+        stdout_lines = [self._redact_diagnostic_text(line) for line in list(self.stdout_noise)[-10:]]
         if stderr_lines:
             sections.append("stderr:\n" + "\n".join(stderr_lines))
         if stdout_lines:
@@ -768,10 +804,11 @@ class MCPProbe:
 
     def _process_exit_error(self, method: str) -> str:
         exit_code = self.proc.poll() if self.proc else "unknown"
-        command = " ".join([str(self.definition.get("command", "")), *[str(x) for x in self.definition.get("args", [])]])
+        raw_command = str(self.definition.get("command", "")).strip()
+        command = Path(raw_command).name if raw_command else "configured command"
         message = (
-            f"The MCP command exited with code {exit_code} while waiting for {method}.\n"
-            f"Command: {command}\n{self._diagnostic_tail()}"
+            f"The MCP command '{command}' exited with code {exit_code} while waiting for {method}.\n"
+            f"{self._diagnostic_tail()}"
         )
         log("ERROR", message)
         return message[:5000]
@@ -832,6 +869,7 @@ class MCPProbe:
                         detail = f"JSON-RPC error {code}: {detail}"
                 else:
                     detail = str(error)
+                detail = self._redact_diagnostic_text(detail)
                 diagnostics = self._diagnostic_tail()
                 raise RuntimeError(f"MCP request {method} failed: {detail}\n{diagnostics}")
             result = reply.get("result")
