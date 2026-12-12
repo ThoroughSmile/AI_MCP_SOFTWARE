@@ -21,6 +21,36 @@ import app
 
 
 class ManagerUnitTests(unittest.TestCase):
+    def test_manager_save_rejects_data_directory_symlink_swapped_after_startup(self):
+        with tempfile.TemporaryDirectory(prefix="manager-data-root-swap-") as folder:
+            root = Path(folder)
+            data = root / "data"
+            backup = root / "data-original"
+            outside = root / "outside"
+            outside.mkdir()
+            with (
+                patch.object(app, "DATA_DIR", data),
+                patch.object(app, "CONFIG_PATH", data / "config.json"),
+                patch.object(app, "USER_EXTENSIONS_DIR", data / "specialized_integrations"),
+            ):
+                app.ensure_storage()
+                data.rename(backup)
+                try:
+                    data.symlink_to(outside, target_is_directory=True)
+                except OSError as exc:
+                    data.unlink(missing_ok=True)
+                    backup.rename(data)
+                    if getattr(exc, "winerror", None) in {5, 1314} or getattr(exc, "errno", None) in {1, 13, 95}:
+                        self.skipTest("This environment does not permit creating directory symlinks.")
+                    raise
+                try:
+                    with self.assertRaisesRegex(ValueError, "data directory must be a real directory"):
+                        app.save_config({"servers": [], "settings": {}})
+                    self.assertEqual(list(outside.iterdir()), [])
+                finally:
+                    data.unlink(missing_ok=True)
+                    backup.rename(data)
+
     def test_manager_storage_rejects_symlinked_data_directory(self):
         with tempfile.TemporaryDirectory(prefix="manager-storage-link-") as folder:
             root = Path(folder)
