@@ -148,6 +148,7 @@ class ManagerUnitTests(unittest.TestCase):
                     "schema_version": 2, "servers": [server],
                     "settings": {"lmstudio_config_path": str(lmstudio_path), "lmstudio_api_url": "http://127.0.0.1:1234"},
                 })
+                lmstudio_path.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
                 result = app.apply_server_to_lmstudio("fixture")
                 saved = json.loads(lmstudio_path.read_text(encoding="utf-8"))
                 self.assertIn("Fixture", saved["mcpServers"])
@@ -176,6 +177,7 @@ class ManagerUnitTests(unittest.TestCase):
                     "schema_version": 2, "servers": [server],
                     "settings": {"lmstudio_config_path": str(lmstudio_path), "lmstudio_api_url": "http://127.0.0.1:1234"},
                 })
+                lmstudio_path.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
                 app.apply_server_to_lmstudio("fixture")
                 external = json.loads(lmstudio_path.read_text(encoding="utf-8"))
                 external["mcpServers"]["Fixture"]["args"] = ["manually-edited.js"]
