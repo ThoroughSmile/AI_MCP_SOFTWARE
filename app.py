@@ -102,9 +102,33 @@ main().catch((error) => {
 
 
 
+def redact_sensitive_text(value: Any) -> str:
+    """Mask common credential formats before diagnostic text reaches the dashboard."""
+    message = str(value)
+    patterns = (
+        (r"(?i)\\bBearer\\s+[^\\s\\\"',;]+", "Bearer [REDACTED]"),
+        (
+            r"(?i)\\b(authorization|proxy-authorization|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|passwd|secret)(\\s*[:=]\\s*)(?:Bearer\\s+)?(?:\\\"[^\\\"]*\\\"|'[^']*'|[^\\s,;&}]+)",
+            r"\\1\\2[REDACTED]",
+        ),
+        (r"(?i)(https?://)[^/\\s:@]+:[^@\\s/]+@", r"\\1[REDACTED]@"),
+        (
+            r"(?i)(--(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|secret)(?:=|\\s+))[^\\s]+",
+            r"\\1[REDACTED]",
+        ),
+    )
+    for pattern, replacement in patterns:
+        message = re.sub(pattern, replacement, message)
+    return message
+
+
 def log(level: str, message: str) -> None:
     with LOG_LOCK:
-        LOGS.appendleft({"time": time.strftime("%H:%M:%S"), "level": level.upper(), "message": str(message)[:1000]})
+        LOGS.appendleft({
+            "time": time.strftime("%H:%M:%S"),
+            "level": level.upper(),
+            "message": redact_sensitive_text(message)[:1000],
+        })
 
 
 def build_process_args(argv: list[str]) -> list[str] | str:
@@ -2588,8 +2612,7 @@ class Handler(BaseHTTPRequestHandler):
                     server = next((x for x in load_config()["servers"] if x.get("id") == sid), None)
                     if not server:
                         raise KeyError("MCP server not found.")
-                    safe = {k: v for k, v in server.items() if k not in {"env", "headers", "lmstudio_extra"}}
-                    self._json(200, safe)
+                    self._json(200, public_server_record(server))
                 elif dashboard_match:
                     integration = get_integration(unquote(dashboard_match.group(1)))
                     if not integration or not integration.get("dashboard"):
