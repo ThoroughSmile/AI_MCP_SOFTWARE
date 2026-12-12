@@ -149,6 +149,23 @@ class ManagerUnitTests(unittest.TestCase):
             self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"new": True})
             self.assertFalse(list(Path(folder).glob("*.tmp")))
 
+    def test_log_redaction_masks_common_credentials(self):
+        message = (
+            "Authorization: Bearer private-bearer-value; "
+            "api_key=private-query-value; "
+            "https://alice:private-url-password@example.invalid/mcp; "
+            "--token private-argument-token"
+        )
+        redacted = app.redact_sensitive_text(message)
+        for secret in (
+            "private-bearer-value",
+            "private-query-value",
+            "private-url-password",
+            "private-argument-token",
+        ):
+            self.assertNotIn(secret, redacted)
+        self.assertIn("[REDACTED]", redacted)
+
     def test_normalize_numeric_extension_fields_rejects_non_finite_values(self):
         normalized = app.normalize_field({
             "key": "temperature",
