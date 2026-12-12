@@ -161,14 +161,20 @@ class ManagerUnitTests(unittest.TestCase):
     def test_log_redaction_masks_common_credentials(self):
         message = (
             "Authorization: Bearer private-bearer-value; "
+            "Proxy-Authorization: Basic private-basic-value; "
             "api_key=private-query-value; "
+            "client_secret=private-client-secret; "
+            "Cookie: session=private-cookie-value; "
             "https://alice:private-url-password@example.invalid/mcp; "
-            "--token private-argument-token"
+            "--auth-token private-argument-token"
         )
         redacted = app.redact_sensitive_text(message)
         for secret in (
             "private-bearer-value",
+            "private-basic-value",
             "private-query-value",
+            "private-client-secret",
+            "private-cookie-value",
             "private-url-password",
             "private-argument-token",
         ):
