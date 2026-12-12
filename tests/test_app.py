@@ -29,6 +29,25 @@ class ManagerUnitTests(unittest.TestCase):
             self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"new": True})
             self.assertFalse(list(Path(folder).glob("*.tmp")))
 
+    def test_public_state_does_not_expose_integration_install_paths(self):
+        with (
+            patch.object(app, "load_config", return_value={"servers": [], "settings": {}}),
+            patch.object(app, "integrations_catalog", return_value=[{
+                "id": "sample",
+                "name": "Sample integration",
+                "folder": "C:/Users/example/.mcp-manager/specialized_integrations/sample",
+                "dashboard": "dashboard/index.html",
+                "backend": "plugin.py",
+                "trusted_code": True,
+            }]),
+            patch.object(app, "lmstudio_status", return_value={"found": False}),
+        ):
+            payload = app.public_state()
+        integration = payload["integrations"][0]
+        self.assertNotIn("folder", integration)
+        self.assertEqual(integration["dashboard"], "dashboard/index.html")
+        self.assertEqual(integration["backend"], "plugin.py")
+
     def test_validate_server_accepts_local_and_remote_definitions(self):
         local = app.validate_server({
             "name": "Local fixture", "transport": "stdio",
