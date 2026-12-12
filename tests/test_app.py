@@ -267,6 +267,29 @@ class ManagerUnitTests(unittest.TestCase):
             self.assertEqual(current["workspace_root"], str(workspace.resolve()))
             self.assertEqual(current["settings"]["maxReadLines"], 750)
 
+    def test_unified_workspace_settings_reject_oversized_files(self):
+        with tempfile.TemporaryDirectory(prefix="manager-unified-large-settings-") as folder:
+            root = Path(folder)
+            project = root / "Unified"
+            project.mkdir()
+            (project / "package.json").write_text(
+                json.dumps({"name": "unified-local-ai-mcp"}), encoding="utf-8"
+            )
+            (project / "server.mjs").write_text("// test fixture", encoding="utf-8")
+            data = root / "data"
+            data.mkdir()
+            (data / "workspace-settings.json").write_text(" " * (64 * 1024 + 1), encoding="utf-8")
+            server = {
+                "id": "unified", "transport": "stdio",
+                "command": "node", "args": ["server.mjs"], "cwd": str(project),
+                "env": {"UNIFIED_MCP_DATA_DIR": str(data), "WORKSPACE_ROOT": str(project)},
+            }
+            with self.assertRaisesRegex(ValueError, "exceed the 64 KB size limit"):
+                app.read_unified_workspace_settings(server)
+            controls = app.unified_workspace_controls(server)
+            self.assertFalse(controls["valid"])
+            self.assertIn("64 KB", controls["error"])
+
     def test_unified_workspace_settings_reject_symlinked_settings_files(self):
         with tempfile.TemporaryDirectory(prefix="manager-unified-symlink-") as folder:
             root = Path(folder)
