@@ -541,6 +541,31 @@ class ManagerUnitTests(unittest.TestCase):
             self.assertEqual(current["workspace_root"], str(workspace.resolve()))
             self.assertEqual(current["settings"]["maxReadLines"], 750)
 
+    def test_unified_memory_bridge_rejects_symlinked_store_module(self):
+        with tempfile.TemporaryDirectory(prefix="manager-unified-store-link-") as folder:
+            root = Path(folder)
+            project = root / "Unified"
+            project.mkdir()
+            (project / "package.json").write_text(
+                json.dumps({"name": "unified-local-ai-mcp"}), encoding="utf-8"
+            )
+            (project / "server.mjs").write_text("// test fixture", encoding="utf-8")
+            outside = root / "external-memory-store.mjs"
+            outside.write_text("export const unexpected = true;", encoding="utf-8")
+            try:
+                (project / "memory-store.mjs").symlink_to(outside)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) in {5, 1314} or getattr(exc, "errno", None) in {1, 13, 95}:
+                    self.skipTest("This environment does not permit creating file symlinks.")
+                raise
+            server = {
+                "id": "unified", "transport": "stdio",
+                "command": "node", "args": ["server.mjs"], "cwd": str(project),
+                "env": {"UNIFIED_MCP_DATA_DIR": str(root / "data")},
+            }
+            self.assertIsNone(app.unified_memory_location(server))
+            self.assertEqual(outside.read_text(encoding="utf-8"), "export const unexpected = true;")
+
     def test_unified_workspace_settings_reject_oversized_files(self):
         with tempfile.TemporaryDirectory(prefix="manager-unified-large-settings-") as folder:
             root = Path(folder)
