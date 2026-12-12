@@ -800,6 +800,60 @@ class ManagerUnitTests(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2)
 
+    def test_remote_mcp_probe_rejects_redirects_without_forwarding_credentials(self):
+        target_hits = []
+        class TargetHandler(BaseHTTPRequestHandler):
+            def log_message(self, _format, *_args):
+                return
+            def do_POST(self):
+                target_hits.append(dict(self.headers.items()))
+                self.send_response(500)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        target = ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+        target_thread = threading.Thread(target=target.serve_forever, daemon=True)
+        target_thread.start()
+        class RedirectHandler(BaseHTTPRequestHandler):
+            def log_message(self, _format, *_args):
+                return
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(length)
+                self.send_response(307)
+                self.send_header(
+                    "Location",
+                    f"http://127.0.0.1:{target.server_port}/capture",
+                )
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        redirect = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+        redirect_thread = threading.Thread(target=redirect.serve_forever, daemon=True)
+        redirect_thread.start()
+        try:
+            definition = {
+                "url": f"http://127.0.0.1:{redirect.server_port}/mcp",
+                "headers": {"Authorization": "Bearer never-forward-this"},
+            }
+            with self.assertRaisesRegex(RuntimeError, "HTTP 307"):
+                app.MCPHTTPProbe(definition).run()
+            self.assertEqual(target_hits, [])
+        finally:
+            redirect.shutdown()
+            redirect.server_close()
+            redirect_thread.join(timeout=2)
+            target.shutdown()
+            target.server_close()
+            target_thread.join(timeout=2)
+
+    def test_remote_mcp_url_rejects_embedded_credentials(self):
+        with self.assertRaisesRegex(ValueError, "Do not put credentials in the MCP URL"):
+            app.validate_server({
+                "name": "Credential URL",
+                "transport": "http",
+                "url": "https://alice:secret@example.invalid/mcp",
+            })
     def test_remote_mcp_probe_rejects_non_json_rpc_endpoint(self):
         class FixtureHandler(BaseHTTPRequestHandler):
             def log_message(self, _format, *_args):
