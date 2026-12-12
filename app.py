@@ -284,14 +284,48 @@ def extension_directories() -> list[Path]:
     return [LOCAL_EXTENSIONS_DIR, USER_EXTENSIONS_DIR]
 
 
+def safe_extension_file(folder: Path, relative_path: Path | None) -> Path | None:
+    """Return a referenced regular file only when no package path component is a symlink."""
+    if relative_path is None:
+        return None
+    try:
+        folder_info = folder.lstat()
+        if stat.S_ISLNK(folder_info.st_mode) or not stat.S_ISDIR(folder_info.st_mode):
+            return None
+        candidate = folder
+        for index, part in enumerate(relative_path.parts):
+            candidate = candidate / part
+            info = candidate.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                return None
+            if index < len(relative_path.parts) - 1:
+                if not stat.S_ISDIR(info.st_mode):
+                    return None
+            elif not stat.S_ISREG(info.st_mode):
+                return None
+        return candidate
+    except OSError:
+        return None
+
+
 def integrations_catalog() -> list[dict[str, Any]]:
     found: dict[str, dict[str, Any]] = {}
     for root in extension_directories():
-        if not root.exists():
+        try:
+            root_info = root.lstat()
+            if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+                continue
+        except OSError:
             continue
         for folder in root.iterdir():
-            manifest_path = folder / "manifest.json"
-            if not folder.is_dir() or not manifest_path.is_file():
+            try:
+                folder_info = folder.lstat()
+                if stat.S_ISLNK(folder_info.st_mode) or not stat.S_ISDIR(folder_info.st_mode):
+                    continue
+            except OSError:
+                continue
+            manifest_path = safe_extension_file(folder, Path("manifest.json"))
+            if manifest_path is None:
                 continue
             try:
                 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -302,8 +336,10 @@ def integrations_catalog() -> list[dict[str, Any]]:
                 normalized = [x for x in (normalize_field(f) for f in fields if isinstance(f, dict)) if x] if isinstance(fields, list) else []
                 dashboard_path = safe_relative_path(manifest.get("dashboard", ""))
                 backend_path = safe_relative_path(manifest.get("backend", ""))
-                dashboard = str(dashboard_path) if dashboard_path else ""
-                backend = str(backend_path) if backend_path and str(backend_path).lower().endswith(".py") else ""
+                dashboard_file = safe_extension_file(folder, dashboard_path)
+                backend_file = safe_extension_file(folder, backend_path) if backend_path and str(backend_path).lower().endswith(".py") else None
+                dashboard = str(dashboard_path) if dashboard_file else ""
+                backend = str(backend_path) if backend_file else ""
                 found[iid] = {
                     "id": iid,
                     "name": str(manifest.get("name", iid))[:100],
@@ -311,11 +347,11 @@ def integrations_catalog() -> list[dict[str, Any]]:
                     "version": str(manifest.get("version", "0.1.0"))[:30],
                     "icon": str(manifest.get("icon", "puzzle"))[:30],
                     "fields": normalized,
-                    "dashboard": dashboard if dashboard and (folder / dashboard).is_file() else "",
-                    "backend": backend if backend and (folder / backend).is_file() else "",
+                    "dashboard": dashboard,
+                    "backend": backend,
                     "folder": str(folder),
                     "source": "local" if root == LOCAL_EXTENSIONS_DIR else "installed",
-                    "trusted_code": bool(backend and (folder / backend).is_file()),
+                    "trusted_code": bool(backend),
                 }
             except Exception as exc:
                 log("WARNING", f"Could not load integration manifest in {folder.name}: {exc}")
@@ -1153,6 +1189,9 @@ def run_plugin_action(integration_id: str, action: str, payload: dict[str, Any],
     # Integration code is executable. It is loaded only after the user installs
     # the package and invokes its action from this local application.
     iid = integration["id"]
+    backend_file = safe_extension_file(Path(integration["folder"]), Path(backend))
+    if backend_file is None:
+        raise ValueError("The integration backend must remain a regular file inside its package.")
     module = PLUGIN_MODULES.get(iid)
     if module is None:
         package_name = f"mcp_manager_extension_{iid}"
@@ -1161,7 +1200,7 @@ def run_plugin_action(integration_id: str, action: str, payload: dict[str, Any],
         package.__package__ = package_name
         sys.modules[package_name] = package
         module_name = package_name + ".plugin"
-        spec = importlib.util.spec_from_file_location(module_name, Path(integration["folder"]) / backend)
+        spec = importlib.util.spec_from_file_location(module_name, backend_file)
         if not spec or not spec.loader:
             sys.modules.pop(package_name, None)
             raise RuntimeError("Could not load this integration's backend module.")
@@ -2440,8 +2479,11 @@ class Handler(BaseHTTPRequestHandler):
                     if not integration or not integration.get("dashboard"):
                         self._json(404, {"error": "This integration has no dashboard file."})
                         return
-                    file_path = (Path(integration["folder"]) / integration["dashboard"]).resolve()
-                    if Path(integration["folder"]).resolve() not in file_path.parents:
+                    file_path = safe_extension_file(
+                        Path(integration["folder"]),
+                        safe_relative_path(integration["dashboard"]),
+                    )
+                    if file_path is None:
                         self._json(400, {"error": "Invalid dashboard path."})
                         return
                     self._send(200, file_path.read_bytes(), "text/html; charset=utf-8")
