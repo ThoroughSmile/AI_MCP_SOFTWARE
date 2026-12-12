@@ -1982,7 +1982,10 @@ def public_state() -> dict[str, Any]:
     return {
         "servers": servers,
         "memory_servers": memory_servers,
-        "integrations": integrations_catalog(),
+        "integrations": [
+            {key: value for key, value in integration.items() if key != "folder"}
+            for integration in integrations_catalog()
+        ],
         "lmstudio": lmstudio_status(),
         "app": {"name": APP_NAME, "version": APP_VERSION},
     }
@@ -2357,6 +2360,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Content-Security-Policy", "frame-ancestors 'self'")
         self.end_headers()
         self.wfile.write(body)
 
