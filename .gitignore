@@ -1,1 +1,26 @@
-TEMP GITIGNORE
+# Python bytecode and local environments
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+.venv/
+venv/
+env/
+
+# Local secrets and environment configuration
+.env
+.env.*
+!.env.example
+
+# Runtime data, logs, temporary files, and backups
+data/
+*.log
+*.tmp
+*.bak
+*.backup-*
+
+# Editor and operating-system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
