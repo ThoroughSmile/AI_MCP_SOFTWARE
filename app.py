@@ -168,9 +168,17 @@ def assert_regular_file(path: Path, label: str, *, max_size: int | None = None) 
     return True
 
 
+def set_private_permissions(path: Path, mode: int) -> None:
+    """Restrict local data permissions on POSIX; Windows uses inherited user ACLs."""
+    if os.name != "nt":
+        path.chmod(mode)
+
+
 def ensure_storage() -> None:
     assert_real_directory(DATA_DIR, "MCP Manager data directory", create=True)
+    set_private_permissions(DATA_DIR, 0o700)
     assert_real_directory(USER_EXTENSIONS_DIR, "Specialized integration install directory", create=True)
+    set_private_permissions(USER_EXTENSIONS_DIR, 0o700)
     if not assert_regular_file(CONFIG_PATH, "MCP Manager configuration file", max_size=4 * 1024 * 1024):
         try:
             with CONFIG_PATH.open("x", encoding="utf-8") as config_file:
@@ -178,6 +186,7 @@ def ensure_storage() -> None:
                 config_file.write("\n")
         except FileExistsError:
             assert_regular_file(CONFIG_PATH, "MCP Manager configuration file")
+    set_private_permissions(CONFIG_PATH, 0o600)
 
 
 def clean_id(value: str) -> str:
@@ -202,6 +211,8 @@ def atomic_json_write(path: Path, data: dict[str, Any], make_backup: bool = Fals
     )
     try:
         temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        if path == CONFIG_PATH:
+            set_private_permissions(temporary, 0o600)
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
