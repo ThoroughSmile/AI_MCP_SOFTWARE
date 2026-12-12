@@ -259,6 +259,7 @@ def load_config() -> dict[str, Any]:
 
 def save_config(data: dict[str, Any]) -> None:
     with CONFIG_LOCK:
+        ensure_storage()
         data["schema_version"] = 2
         atomic_json_write(CONFIG_PATH, data)
 
@@ -358,6 +359,7 @@ def extension_directories() -> list[Path]:
 
 
 def ensure_real_extension_root() -> None:
+    assert_real_directory(DATA_DIR, "MCP Manager data directory")
     assert_real_directory(USER_EXTENSIONS_DIR, "Specialized integration install directory", create=True)
 
 
