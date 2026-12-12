@@ -121,11 +121,38 @@ def build_process_args(argv: list[str]) -> list[str] | str:
     return f'"{comspec}" /d /s /c "{command}"'
 
 
+def assert_real_directory(path: Path, label: str, *, create: bool = False) -> None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if not create:
+            raise
+        path.mkdir(parents=True, exist_ok=True)
+        info = path.lstat()
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"{label} must be a real directory, not a symbolic link or file.")
+
+
+def assert_regular_file(path: Path, label: str) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"{label} must be a regular file, not a symbolic link or directory.")
+    return True
+
+
 def ensure_storage() -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    USER_EXTENSIONS_DIR.mkdir(parents=True, exist_ok=True)
-    if not CONFIG_PATH.exists():
-        CONFIG_PATH.write_text(json.dumps(DEFAULT_CONFIG, indent=2), encoding="utf-8")
+    assert_real_directory(DATA_DIR, "MCP Manager data directory", create=True)
+    assert_real_directory(USER_EXTENSIONS_DIR, "Specialized integration install directory", create=True)
+    if not assert_regular_file(CONFIG_PATH, "MCP Manager configuration file"):
+        try:
+            with CONFIG_PATH.open("x", encoding="utf-8") as config_file:
+                json.dump(DEFAULT_CONFIG, config_file, indent=2)
+                config_file.write("\\n")
+        except FileExistsError:
+            assert_regular_file(CONFIG_PATH, "MCP Manager configuration file")
 
 
 def clean_id(value: str) -> str:
@@ -329,13 +356,7 @@ def extension_directories() -> list[Path]:
 
 
 def ensure_real_extension_root() -> None:
-    try:
-        root_info = USER_EXTENSIONS_DIR.lstat()
-    except FileNotFoundError:
-        USER_EXTENSIONS_DIR.mkdir(parents=True, exist_ok=True)
-        root_info = USER_EXTENSIONS_DIR.lstat()
-    if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
-        raise ValueError("The specialized integration install directory must be a real directory, not a symbolic link.")
+    assert_real_directory(USER_EXTENSIONS_DIR, "Specialized integration install directory", create=True)
 
 
 def safe_extension_file(folder: Path, relative_path: Path | None) -> Path | None:
