@@ -29,6 +29,33 @@ class ManagerUnitTests(unittest.TestCase):
             self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"new": True})
             self.assertFalse(list(Path(folder).glob("*.tmp")))
 
+    def test_normalize_numeric_extension_fields_rejects_non_finite_values(self):
+        normalized = app.normalize_field({
+            "key": "temperature",
+            "type": "range",
+            "default": float("inf"),
+            "min": float("nan"),
+            "max": float("inf"),
+            "step": 0,
+        })
+        self.assertEqual(normalized["default"], "")
+        self.assertEqual(normalized["min"], 0.0)
+        self.assertEqual(normalized["max"], 100.0)
+        self.assertEqual(normalized["step"], 1.0)
+        json.dumps(normalized, allow_nan=False)
+
+        invalid_bounds = app.normalize_field({
+            "key": "limit",
+            "type": "number",
+            "default": "not-a-number",
+            "min": 20,
+            "max": 10,
+            "step": -2,
+        })
+        self.assertEqual(invalid_bounds["default"], "")
+        self.assertEqual((invalid_bounds["min"], invalid_bounds["max"]), (0.0, 100.0))
+        self.assertEqual(invalid_bounds["step"], 1.0)
+        json.dumps(invalid_bounds, allow_nan=False)
     def test_public_state_does_not_expose_integration_install_paths(self):
         with (
             patch.object(app, "load_config", return_value={"servers": [], "settings": {}}),
