@@ -291,6 +291,51 @@ class ManagerUnitTests(unittest.TestCase):
         self.assertFalse(app.local_http_request_allowed("127.0.0.1:9999"))
         self.assertFalse(app.local_http_request_allowed("127.0.0.1", "http://localhost:8766"))
 
+    def test_extension_catalog_ignores_symlinked_packages_and_referenced_files(self):
+        with tempfile.TemporaryDirectory(prefix="manager-extension-links-") as folder:
+            root = Path(folder)
+            local_root = root / "local"
+            installed_root = root / "installed"
+            package = local_root / "sample"
+            outside = root / "outside"
+            package.mkdir(parents=True)
+            installed_root.mkdir()
+            outside.mkdir()
+            (outside / "manifest.json").write_text(
+                json.dumps({"id": "linked-folder", "name": "Linked folder"}),
+                encoding="utf-8",
+            )
+            (outside / "outside.py").write_text("def handle_action(*args): return {}", encoding="utf-8")
+            (outside / "outside.html").write_text("<h1>Outside</h1>", encoding="utf-8")
+            (package / "manifest.json").write_text(json.dumps({
+                "id": "sample",
+                "name": "Sample",
+                "backend": "plugin.py",
+                "dashboard": "dashboard/index.html",
+            }), encoding="utf-8")
+
+            try:
+                (local_root / "linked-folder").symlink_to(outside, target_is_directory=True)
+                (package / "plugin.py").symlink_to(outside / "outside.py")
+                (package / "dashboard").mkdir()
+                (package / "dashboard" / "index.html").symlink_to(outside / "outside.html")
+            except OSError as exc:
+                if getattr(exc, "winerror", None) in {5, 1314} or getattr(exc, "errno", None) in {1, 13, 95}:
+                    self.skipTest("This environment does not permit creating file and directory symlinks.")
+                raise
+
+            with patch.object(app, "LOCAL_EXTENSIONS_DIR", local_root), patch.object(
+                app, "USER_EXTENSIONS_DIR", installed_root
+            ):
+                catalog = app.integrations_catalog()
+
+            self.assertEqual([item["id"] for item in catalog], ["sample"])
+            self.assertEqual(catalog[0]["backend"], "")
+            self.assertEqual(catalog[0]["dashboard"], "")
+            self.assertFalse(catalog[0]["trusted_code"])
+            self.assertIsNone(app.safe_extension_file(package, Path("plugin.py")))
+            self.assertIsNone(app.safe_extension_file(package, Path("dashboard/index.html")))
+
     def test_extension_archive_rejects_symbolic_link_entries(self):
         with tempfile.TemporaryDirectory(prefix="manager-zip-symlink-") as folder:
             archive_path = Path(folder) / "symlink.zip"
