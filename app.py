@@ -1293,7 +1293,7 @@ def install_extension_zip(encoded: str) -> dict[str, Any]:
                     or "\x00" in info.filename
                     or any(not is_portable_path_component(part) for part in member.parts)
                 ):
-                    raise ValueError("The integration package contains an unsafe or non-portable file path.")
+                    raise ValueError("The integration package contains an unsafe file path or a non-portable name.")
                 collision_key = normalized_name.casefold()
                 if collision_key in seen_paths:
                     raise ValueError("The integration package contains duplicate or case-colliding file paths.")
