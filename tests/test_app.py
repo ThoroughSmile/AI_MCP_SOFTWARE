@@ -5,6 +5,7 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import tempfile
+import stat
 import unittest
 import zipfile
 from pathlib import Path
@@ -219,6 +220,42 @@ class ManagerUnitTests(unittest.TestCase):
             current = app.read_unified_workspace_settings(server)
             self.assertEqual(current["workspace_root"], str(workspace.resolve()))
             self.assertEqual(current["settings"]["maxReadLines"], 750)
+
+    def test_local_http_request_validation_rejects_dns_rebinding_and_foreign_origins(self):
+        self.assertTrue(app.local_http_request_allowed("127.0.0.1:8766"))
+        self.assertTrue(app.local_http_request_allowed("localhost:8766", "http://127.0.0.1:8766"))
+        self.assertTrue(app.local_http_request_allowed("[::1]:8766", "http://localhost:8766"))
+        self.assertFalse(app.local_http_request_allowed("attacker.example:8766"))
+        self.assertFalse(app.local_http_request_allowed("127.0.0.1:8766", "http://attacker.example:8766"))
+        self.assertFalse(app.local_http_request_allowed("127.0.0.1:8766", "https://localhost:8766"))
+        self.assertFalse(app.local_http_request_allowed("127.0.0.1:9999"))
+        self.assertFalse(app.local_http_request_allowed("127.0.0.1", "http://localhost:8766"))
+
+    def test_extension_archive_rejects_symbolic_link_entries(self):
+        with tempfile.TemporaryDirectory(prefix="manager-zip-symlink-") as folder:
+            archive_path = Path(folder) / "symlink.zip"
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                link = zipfile.ZipInfo("manifest.json")
+                link.create_system = 3
+                link.external_attr = (stat.S_IFLNK | 0o777) << 16
+                archive.writestr(link, "outside-target")
+            import base64
+            encoded = base64.b64encode(archive_path.read_bytes()).decode("ascii")
+            with patch.object(app, "DATA_DIR", Path(folder)):
+                with self.assertRaisesRegex(ValueError, "symbolic link"):
+                    app.install_extension_zip(encoded)
+
+    def test_extension_archive_rejects_excessive_entry_count(self):
+        with tempfile.TemporaryDirectory(prefix="manager-zip-many-") as folder:
+            archive_path = Path(folder) / "many.zip"
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                for index in range(2_001):
+                    archive.writestr(f"files/{index}.txt", "")
+            import base64
+            encoded = base64.b64encode(archive_path.read_bytes()).decode("ascii")
+            with patch.object(app, "DATA_DIR", Path(folder)):
+                with self.assertRaisesRegex(ValueError, "2,000"):
+                    app.install_extension_zip(encoded)
 
     def test_extension_archive_rejects_path_traversal(self):
         with tempfile.TemporaryDirectory(prefix="manager-zip-") as folder:
