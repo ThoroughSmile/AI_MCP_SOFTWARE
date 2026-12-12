@@ -516,6 +516,36 @@ def validate_server(payload: dict[str, Any], existing: dict[str, Any] | None = N
     return record
 
 
+def public_server_record(server: dict[str, Any]) -> dict[str, Any]:
+    """Return only the server metadata required by the local dashboard."""
+    allowed = (
+        "id", "name", "transport", "enabled", "specialized_integration_id",
+        "last_test_tool_count",
+    )
+    result = {key: server[key] for key in allowed if key in server}
+    tools = server.get("tools", [])
+    result["tools"] = [
+        {
+            "name": str(tool.get("name", ""))[:160],
+            "description": str(tool.get("description", ""))[:1000],
+        }
+        for tool in tools
+        if isinstance(tool, dict) and str(tool.get("name", "")).strip()
+    ] if isinstance(tools, list) else []
+    disabled = server.get("disabled_tools", [])
+    result["disabled_tools"] = [
+        str(name)[:160] for name in disabled if isinstance(name, str) and name
+    ] if isinstance(disabled, list) else []
+    result["has_env"] = bool(server.get("env"))
+    result["has_headers"] = bool(server.get("headers"))
+    result["registered"] = bool(server.get("lmstudio_registered"))
+    result["tool_controls"] = server.get("transport") == "stdio"
+    workspace_controls = unified_workspace_controls(server)
+    if workspace_controls:
+        result["workspace_controls"] = workspace_controls
+    return result
+
+
 def server_to_lmstudio(server: dict[str, Any]) -> dict[str, Any]:
     """Build the LM Studio entry, using a tiny local proxy only when tool filters are set."""
     if server.get("transport") == "http":
@@ -1678,7 +1708,7 @@ def add_folder_mcp(folder_value: str, entry_value: str = "") -> dict[str, Any]:
         registration_message = str(exc)
         log("WARNING", f"'{record['name']}' was added but not yet linked to LM Studio: {exc}")
     log("INFO", f"Added MCP folder '{info['name']}'.")
-    safe_record = {k: v for k, v in record.items() if k not in {"env", "headers", "lmstudio_extra"}}
+    safe_record = public_server_record(record)
     return {
         "server": safe_record, "registered": registered,
         "message": "Added to LM Studio." if registered else "Added to MCP Manager. LM Studio connection needs attention.",
@@ -2104,17 +2134,7 @@ def public_state() -> dict[str, Any]:
     config = load_config()
     servers = []
     for server in config["servers"]:
-        entry = {k: v for k, v in server.items() if k not in {"env", "headers", "lmstudio_extra"}}
-        entry["has_env"] = bool(server.get("env"))
-        entry["has_headers"] = bool(server.get("headers"))
-        entry["registered"] = bool(server.get("lmstudio_registered"))
-        entry["tool_controls"] = server.get("transport") == "stdio"
-        entry["tools"] = server.get("tools", [])
-        entry["disabled_tools"] = server.get("disabled_tools", [])
-        workspace_controls = unified_workspace_controls(server)
-        if workspace_controls:
-            entry["workspace_controls"] = workspace_controls
-        servers.append(entry)
+        servers.append(public_server_record(server))
     memory_servers = []
     for server in config["servers"]:
         if unified_memory_location(server):
@@ -2711,7 +2731,7 @@ class Handler(BaseHTTPRequestHandler):
                     cfg["servers"].append(record)
                 save_config(cfg)
                 log("INFO", f"Saved MCP server definition '{record['name']}'.")
-                self._json(200, {"server": {k: v for k, v in record.items() if k not in {"env", "headers", "lmstudio_extra"}}})
+                self._json(200, {"server": public_server_record(record)})
                 return
             if path == "/api/import-lmstudio":
                 self._json(200, {"imported": import_from_lmstudio()})
