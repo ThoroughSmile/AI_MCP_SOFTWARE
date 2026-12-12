@@ -969,6 +969,36 @@ class ManagerUnitTests(unittest.TestCase):
             target.server_close()
             target_thread.join(timeout=2)
 
+    def test_remote_mcp_headers_require_https_except_on_loopback(self):
+        with self.assertRaisesRegex(ValueError, "credentials and custom headers require HTTPS"):
+            app.validate_server({
+                "name": "Insecure remote MCP",
+                "transport": "http",
+                "url": "http://remote.example.invalid/mcp",
+                "headers": {"Authorization": "Bearer private-token"},
+            })
+        with self.assertRaisesRegex(ValueError, "credentials and custom headers require HTTPS"):
+            app.validate_server({
+                "name": "Insecure custom header",
+                "transport": "http",
+                "url": "http://remote.example.invalid/mcp",
+                "headers": {"X-Workspace-Key": "private-key"},
+            })
+        for hostname in ("localhost", "127.0.0.1", "[::1]"):
+            result = app.validate_server({
+                "name": "Local development MCP",
+                "transport": "http",
+                "url": f"http://{hostname}:8765/mcp",
+                "headers": {"Authorization": "Bearer local-token"},
+            })
+            self.assertEqual(result["transport"], "http")
+        without_credentials = app.validate_server({
+            "name": "Public unauthenticated MCP",
+            "transport": "http",
+            "url": "http://remote.example.invalid/mcp",
+        })
+        self.assertEqual(without_credentials["transport"], "http")
+
     def test_remote_mcp_url_rejects_embedded_credentials(self):
         with self.assertRaisesRegex(ValueError, "Do not put credentials in the MCP URL"):
             app.validate_server({
