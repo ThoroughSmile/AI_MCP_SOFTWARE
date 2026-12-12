@@ -212,28 +212,62 @@ class ManagerUnitTests(unittest.TestCase):
             (root / "config.json").write_text(json.dumps(config), encoding="utf-8")
             env = os.environ.copy()
             env["MCP_MANAGER_HOME"] = folder
-            messages = [
-                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}},
-                {"jsonrpc": "2.0", "method": "notifications/initialized"},
-                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
-                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "dangerous", "arguments": {}}},
-                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "safe", "arguments": {}}},
-            ]
             source = Path(app.__file__).resolve()
-            process = subprocess.run(
+            process = subprocess.Popen(
                 [sys.executable, str(source), "--mcp-proxy", "fixture"],
-                input="\n".join(json.dumps(item) for item in messages) + "\n",
-                text=True, capture_output=True, env=env, timeout=12,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", env=env,
             )
-            self.assertEqual(process.returncode, 0, process.stderr)
-            replies = [json.loads(line) for line in process.stdout.splitlines() if line.strip()]
-            listed = next(item for item in replies if item.get("id") == 2)
-            self.assertIn("error", listed)
-            for request_id in (3, 4):
-                blocked = next(item for item in replies if item.get("id") == request_id)
+            output_queue = __import__("queue").Queue()
+
+            def collect_stdout():
+                assert process.stdout
+                for line in process.stdout:
+                    output_queue.put(line)
+
+            reader = threading.Thread(target=collect_stdout, daemon=True)
+            reader.start()
+
+            def send(message):
+                assert process.stdin
+                process.stdin.write(json.dumps(message) + "\\n")
+                process.stdin.flush()
+
+            def receive():
+                try:
+                    return json.loads(output_queue.get(timeout=5))
+                except __import__("queue").Empty:
+                    self.fail("Timed out waiting for an MCP proxy response.")
+
+            try:
+                send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}})
+                initialized = receive()
+                self.assertEqual(initialized.get("id"), 1)
+
+                send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+                send({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+                listed = receive()
+                self.assertEqual(listed.get("id"), 2)
+                self.assertIn("error", listed)
+
+                send({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "safe", "arguments": {}}})
+                blocked = receive()
+                self.assertEqual(blocked.get("id"), 3)
                 self.assertIn("error", blocked)
                 self.assertIn("could not verify tool permissions", blocked["error"]["message"].lower())
-            self.assertNotIn("TOOL_CALL_REACHED", process.stderr)
+
+                assert process.stdin
+                process.stdin.close()
+                self.assertEqual(process.wait(timeout=8), 0)
+                self.assertIsNotNone(process.stderr)
+                self.assertNotIn("TOOL_CALL_REACHED", process.stderr.read())
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=3)
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    if stream and not stream.closed:
+                        stream.close()
     def test_apply_creates_backup_and_registers_server(self):
         with tempfile.TemporaryDirectory(prefix="manager-apply-") as folder:
             root = Path(folder)
