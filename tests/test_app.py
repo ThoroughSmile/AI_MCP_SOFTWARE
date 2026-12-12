@@ -304,6 +304,31 @@ class ManagerUnitTests(unittest.TestCase):
         self.assertIn("--mcp-proxy", entry["args"])
         self.assertIn("fixture", entry["args"])
 
+    def test_mcp_probe_redacts_sensitive_env_and_arguments_from_diagnostics(self):
+        with tempfile.TemporaryDirectory(prefix="manager-probe-secret-redact-") as folder:
+            script = Path(folder) / "fixture.py"
+            env_secret = "private-env-access-token"
+            arg_secret = "private-cli-api-key"
+            script.write_text(
+                "import os, sys\\n"
+                "print(os.environ['API_ACCESS_TOKEN'], file=sys.stderr, flush=True)\\n"
+                "print(sys.argv[2], file=sys.stderr, flush=True)\\n"
+                "print(os.environ['API_ACCESS_TOKEN'], flush=True)\\n"
+                "sys.exit(1)\\n",
+                encoding="utf-8",
+            )
+            probe = app.MCPProbe({
+                "command": sys.executable,
+                "args": [str(script), "--api-key", arg_secret],
+                "env": {"API_ACCESS_TOKEN": env_secret},
+                "cwd": folder,
+            })
+            with self.assertRaises(RuntimeError) as raised:
+                probe.run()
+            message = str(raised.exception)
+            self.assertNotIn(env_secret, message)
+            self.assertNotIn(arg_secret, message)
+            self.assertIn("[redacted]", message)
     def test_mcp_probe_initializes_and_discovers_tools(self):
         with tempfile.TemporaryDirectory(prefix="manager-probe-") as folder:
             script = Path(folder) / "fixture.py"
