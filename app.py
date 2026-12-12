@@ -1020,7 +1020,7 @@ class MCPHTTPProbe:
             parts = secret.split()
             if len(parts) > 1:
                 expanded.add(parts[-1])
-            for segment in re.split(r"[;,\\s]+", secret):
+            for segment in re.split(r"[;,\s]+", secret):
                 if segment:
                     expanded.add(segment)
                     if "=" in segment:
