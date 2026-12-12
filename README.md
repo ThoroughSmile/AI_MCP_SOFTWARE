@@ -23,7 +23,7 @@ When a configured local Unified MCP is selected, its settings panel lets you cho
 - Safe Mode (read/search only) or Operator Mode (file changes enabled).
 - Maximum lines returned by one read call, from 100 to 2,000.
 
-The folder picker sets the selected folder directly in the Unified MCP's existing `workspace-settings.json`. Restricted mode checks resolved paths against that folder, including absolute paths. Settings changes are picked up by the running Unified MCP; MCP Manager also updates the saved launch environment for the next start. Existing settings are backed up before replacement. Both applications reject symlinked/non-regular workspace settings files and files larger than 64 KB.
+The folder picker sets the selected folder directly in the Unified MCP's existing `workspace-settings.json`. Restricted mode checks resolved paths against that folder, including absolute paths. Settings changes are picked up by the running Unified MCP; MCP Manager also updates the saved launch environment for the next start. Existing settings are backed up before replacement. Both applications reject symlinked/non-regular workspace settings directories and files; workspace settings files larger than 64 KB are rejected, and MCP Manager refuses to overwrite invalid settings automatically.
 
 ## Memory
 
