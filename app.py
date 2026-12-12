@@ -298,13 +298,16 @@ def is_portable_path_component(part: str) -> bool:
     """Reject names that Windows cannot represent consistently."""
     if not part or part.endswith((".", " ")):
         return False
-    if any(ord(char) < 32 or char in '< >:"|?*'.replace(" ", "") for char in part):
+    if any(ord(char) < 32 or char in '<>:"|?*' for char in part):
         return False
     stem = part.split(".", 1)[0].rstrip(" .").upper()
     if stem in WINDOWS_RESERVED_PATH_NAMES or re.fullmatch(r"(?:COM|LPT)[1-9¹²³]", stem):
         return False
-    return len(part.encode("utf-16-le")) // 2 <= 240
-
+    try:
+        component_length = len(part.encode("utf-16-le")) // 2
+    except UnicodeEncodeError:
+        return False
+    return component_length <= 240
 
 def safe_relative_path(value: Any) -> Path | None:
     """Normalize a portable manifest-relative path and reject traversal/absolute paths."""
