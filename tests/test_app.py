@@ -340,6 +340,9 @@ class ManagerUnitTests(unittest.TestCase):
                 "backend": "plugin.py",
                 "dashboard": "dashboard/index.html",
             }), encoding="utf-8")
+            linked_manifest_package = local_root / "linked-manifest"
+            linked_manifest_package.mkdir()
+            (linked_manifest_package / "manifest.json").symlink_to(outside / "manifest.json")
 
             try:
                 (local_root / "linked-folder").symlink_to(outside, target_is_directory=True)
