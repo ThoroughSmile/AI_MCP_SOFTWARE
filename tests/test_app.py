@@ -823,6 +823,26 @@ class ManagerUnitTests(unittest.TestCase):
                     app.install_extension_zip(encoded)
 
 
+    def test_add_npm_mcp_does_not_return_raw_arguments(self):
+        with tempfile.TemporaryDirectory(prefix="manager-add-npm-secret-") as folder:
+            root = Path(folder)
+            secret = "private-npm-api-token"
+            with (
+                patch.object(app, "DATA_DIR", root),
+                patch.object(app, "CONFIG_PATH", root / "config.json"),
+                patch.object(app, "USER_EXTENSIONS_DIR", root / "specialized_integrations"),
+                patch.object(app, "apply_server_to_lmstudio", return_value={}),
+            ):
+                result = app.add_npm_package_mcp({
+                    "name": "Private npm MCP",
+                    "package": "@example/private-mcp",
+                    "args": ["--api-key", secret],
+                })
+                saved = app.load_config()["servers"][0]
+                self.assertEqual(saved["args"], ["--yes", "@example/private-mcp", "--api-key", secret])
+                self.assertNotIn(secret, json.dumps(result))
+                self.assertNotIn("args", result["server"])
+                self.assertEqual(result["server"]["id"], "private-npm-mcp")
     def test_add_remote_mcp_does_not_return_bearer_token(self):
         class TestHandler(app.Handler):
             def _origin_ok(self):
