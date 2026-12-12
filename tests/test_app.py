@@ -240,6 +240,47 @@ class ManagerUnitTests(unittest.TestCase):
             self.assertEqual(current["workspace_root"], str(workspace.resolve()))
             self.assertEqual(current["settings"]["maxReadLines"], 750)
 
+    def test_unified_workspace_settings_reject_symlinked_settings_files(self):
+        with tempfile.TemporaryDirectory(prefix="manager-unified-symlink-") as folder:
+            root = Path(folder)
+            project = root / "Unified"
+            project.mkdir()
+            (project / "package.json").write_text(
+                json.dumps({"name": "unified-local-ai-mcp"}), encoding="utf-8"
+            )
+            (project / "server.mjs").write_text("// test fixture", encoding="utf-8")
+            data = root / "data"
+            data.mkdir()
+            outside = root / "outside-settings.json"
+            external_settings = {
+                "schemaVersion": 2,
+                "accessMode": "unrestricted",
+                "allowedRoot": None,
+                "workspaceRoot": str(root),
+                "permissionMode": "operator",
+                "maxReadLines": 500,
+                "maxReadChars": 32000,
+            }
+            outside.write_text(json.dumps(external_settings), encoding="utf-8")
+            settings_path = data / "workspace-settings.json"
+            try:
+                settings_path.symlink_to(outside)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) in {5, 1314} or getattr(exc, "errno", None) in {1, 13, 95}:
+                    self.skipTest("This environment does not permit creating file symlinks.")
+                raise
+            server = {
+                "id": "unified", "transport": "stdio",
+                "command": "node", "args": ["server.mjs"], "cwd": str(project),
+                "env": {"UNIFIED_MCP_DATA_DIR": str(data), "WORKSPACE_ROOT": str(project)},
+            }
+            with self.assertRaisesRegex(ValueError, "must be a regular file, not a symbolic link"):
+                app.read_unified_workspace_settings(server)
+            controls = app.unified_workspace_controls(server)
+            self.assertFalse(controls["valid"])
+            self.assertIn("symbolic link", controls["error"])
+            self.assertEqual(json.loads(outside.read_text(encoding="utf-8")), external_settings)
+
     def test_local_http_request_validation_rejects_dns_rebinding_and_foreign_origins(self):
         self.assertTrue(app.local_http_request_allowed("127.0.0.1:8766"))
         self.assertTrue(app.local_http_request_allowed("localhost:8766", "http://127.0.0.1:8766"))
