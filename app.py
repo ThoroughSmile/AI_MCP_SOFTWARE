@@ -1155,11 +1155,17 @@ def test_server(server_id: str) -> dict[str, Any]:
     if not server:
         raise KeyError("MCP server not found.")
     remote = server.get("transport") == "http"
-    raw_tools = MCPHTTPProbe(server).run() if remote else MCPProbe(server).run()
+    remote_probe = MCPHTTPProbe(server) if remote else None
+    raw_tools = remote_probe.run() if remote_probe else MCPProbe(server).run()
     tools = []
     for tool in raw_tools:
         if isinstance(tool, dict) and str(tool.get("name", "")).strip():
-            tools.append({"name": str(tool["name"])[:160], "description": str(tool.get("description", ""))[:1000]})
+            name = str(tool["name"])
+            description = str(tool.get("description", ""))
+            if remote_probe:
+                name = remote_probe._redact_secrets(name)
+                description = remote_probe._redact_secrets(description)
+            tools.append({"name": name[:160], "description": description[:1000]})
     config = load_config()
     for item in config["servers"]:
         if item.get("id") == server_id:
