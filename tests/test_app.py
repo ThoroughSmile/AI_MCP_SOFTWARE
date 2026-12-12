@@ -20,6 +20,65 @@ import app
 
 
 class ManagerUnitTests(unittest.TestCase):
+    def test_manager_storage_rejects_symlinked_data_directory(self):
+        with tempfile.TemporaryDirectory(prefix="manager-storage-link-") as folder:
+            root = Path(folder)
+            outside = root / "outside"
+            outside.mkdir()
+            linked = root / "linked-home"
+            try:
+                linked.symlink_to(outside, target_is_directory=True)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) in {5, 1314} or getattr(exc, "errno", None) in {1, 13, 95}:
+                    self.skipTest("This environment does not permit creating directory symlinks.")
+                raise
+            with (
+                patch.object(app, "DATA_DIR", linked),
+                patch.object(app, "CONFIG_PATH", linked / "config.json"),
+                patch.object(app, "USER_EXTENSIONS_DIR", linked / "specialized_integrations"),
+            ):
+                with self.assertRaisesRegex(ValueError, "data directory must be a real directory"):
+                    app.ensure_storage()
+            self.assertEqual(list(outside.iterdir()), [])
+
+    def test_manager_storage_rejects_symlinked_config_file(self):
+        with tempfile.TemporaryDirectory(prefix="manager-config-link-") as folder:
+            root = Path(folder)
+            data = root / "data"
+            data.mkdir()
+            outside = root / "external-config.json"
+            original = json.dumps({"servers": [{"command": "must-not-be-loaded"}], "settings": {}})
+            outside.write_text(original, encoding="utf-8")
+            linked = data / "config.json"
+            try:
+                linked.symlink_to(outside)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) in {5, 1314} or getattr(exc, "errno", None) in {1, 13, 95}:
+                    self.skipTest("This environment does not permit creating file symlinks.")
+                raise
+            with (
+                patch.object(app, "DATA_DIR", data),
+                patch.object(app, "CONFIG_PATH", linked),
+                patch.object(app, "USER_EXTENSIONS_DIR", data / "specialized_integrations"),
+            ):
+                with self.assertRaisesRegex(ValueError, "configuration file must be a regular file"):
+                    app.load_config()
+            self.assertEqual(outside.read_text(encoding="utf-8"), original)
+
+    def test_manager_storage_rejects_non_regular_config_path(self):
+        with tempfile.TemporaryDirectory(prefix="manager-config-directory-") as folder:
+            root = Path(folder)
+            data = root / "data"
+            data.mkdir()
+            config_directory = data / "config.json"
+            config_directory.mkdir()
+            with (
+                patch.object(app, "DATA_DIR", data),
+                patch.object(app, "CONFIG_PATH", config_directory),
+                patch.object(app, "USER_EXTENSIONS_DIR", data / "specialized_integrations"),
+            ):
+                with self.assertRaisesRegex(ValueError, "configuration file must be a regular file"):
+                    app.load_config()
     def test_atomic_json_write_creates_unique_temp_and_backup(self):
         with tempfile.TemporaryDirectory(prefix="manager-json-") as folder:
             target = Path(folder) / "settings.json"
