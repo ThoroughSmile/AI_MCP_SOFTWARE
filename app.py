@@ -36,7 +36,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, unquote, urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 APP_NAME = "MCP Manager"
 APP_VERSION = "0.4.0"
@@ -498,8 +498,14 @@ def validate_server(payload: dict[str, Any], existing: dict[str, Any] | None = N
     else:
         url = str(payload.get("url", "")).strip()[:2000]
         parsed = urlparse(url)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
             raise ValueError("Enter a valid http:// or https:// MCP endpoint URL.")
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError("Do not put credentials in the MCP URL. Use the Sign-in token field instead.")
+        try:
+            parsed.port
+        except ValueError as exc:
+            raise ValueError("The MCP endpoint URL contains an invalid port.") from exc
         record.update({
             "url": url,
             "headers": {str(k): str(v) for k, v in headers.items()},
@@ -866,6 +872,13 @@ class MCPProbe:
 
 
 
+class RejectRemoteRedirects(HTTPRedirectHandler):
+    """Refuse redirects so configured MCP credentials are never forwarded elsewhere."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class MCPHTTPProbe:
     """Temporary Streamable HTTP MCP client used to verify and discover remote tools."""
 
@@ -964,7 +977,7 @@ class MCPHTTPProbe:
             method="POST",
         )
         try:
-            with urlopen(request, timeout=12) as response:
+            with build_opener(RejectRemoteRedirects).open(request, timeout=12) as response:
                 status = response.status
                 body = response.read(self.MAX_RESPONSE_BYTES + 1)
                 response_headers = response.headers
@@ -1055,7 +1068,7 @@ class MCPHTTPProbe:
         })
         request = Request(self.url, headers=headers, method="DELETE")
         try:
-            with urlopen(request, timeout=2):
+            with build_opener(RejectRemoteRedirects).open(request, timeout=2):
                 pass
         except (HTTPError, URLError, TimeoutError, OSError):
             # Session termination is best-effort; some MCP servers do not support DELETE.
