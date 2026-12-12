@@ -670,6 +670,15 @@ class ManagerUnitTests(unittest.TestCase):
             }
             with self.assertRaisesRegex(ValueError, "must be a regular file, not a symbolic link"):
                 app.read_unified_workspace_settings(server)
+            with self.assertRaisesRegex(ValueError, "must be a regular file, not a symbolic link"):
+                app.set_unified_workspace_settings(server, {
+                    "workspace_root": str(root),
+                    "access_mode": "restricted",
+                    "permission_mode": "safe",
+                    "max_read_lines": 500,
+                })
+            with self.assertRaisesRegex(ValueError, "must be a regular file, not a symbolic link"):
+                app.set_unified_workspace_permission(server, "safe")
             controls = app.unified_workspace_controls(server)
             self.assertFalse(controls["valid"])
             self.assertIn("symbolic link", controls["error"])
