@@ -230,7 +230,7 @@ class ManagerUnitTests(unittest.TestCase):
 
             def send(message):
                 assert process.stdin
-                process.stdin.write(json.dumps(message) + "\\n")
+                process.stdin.write(json.dumps(message) + "\n")
                 process.stdin.flush()
 
             def receive():
