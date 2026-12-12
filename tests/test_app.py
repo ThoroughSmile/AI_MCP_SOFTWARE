@@ -982,6 +982,73 @@ class ManagerUnitTests(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2)
 
+    def test_remote_mcp_probe_redacts_credentials_from_json_rpc_errors(self):
+        token = "remote-secret-token"
+        class FixtureHandler(BaseHTTPRequestHandler):
+            def log_message(self, _format, *_args):
+                return
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                request = json.loads(self.rfile.read(length).decode("utf-8"))
+                body = json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "error": {"code": -32000, "message": f"Authentication failed for {token}"},
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            probe = app.MCPHTTPProbe({
+                "url": f"http://127.0.0.1:{server.server_port}/mcp",
+                "headers": {"Authorization": f"Bearer {token}"},
+            })
+            with self.assertRaises(RuntimeError) as raised:
+                probe.run()
+            self.assertNotIn(token, str(raised.exception))
+            self.assertIn("[redacted]", str(raised.exception))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_remote_mcp_probe_does_not_include_http_error_body_in_diagnostics(self):
+        token = "remote-http-error-secret"
+        class FixtureHandler(BaseHTTPRequestHandler):
+            def log_message(self, _format, *_args):
+                return
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(length)
+                body = f"Bearer {token}".encode("utf-8")
+                self.send_response(401)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            probe = app.MCPHTTPProbe({
+                "url": f"http://127.0.0.1:{server.server_port}/mcp",
+                "headers": {"Authorization": f"Bearer {token}"},
+            })
+            with self.assertRaisesRegex(RuntimeError, "HTTP 401") as raised:
+                probe.run()
+            self.assertNotIn(token, str(raised.exception))
+            self.assertNotIn("Bearer", str(raised.exception))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
     def test_remote_mcp_probe_rejects_redirects_without_forwarding_credentials(self):
         target_hits = []
         class TargetHandler(BaseHTTPRequestHandler):
