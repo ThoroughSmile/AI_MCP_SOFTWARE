@@ -149,6 +149,15 @@ class ManagerUnitTests(unittest.TestCase):
             self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"new": True})
             self.assertFalse(list(Path(folder).glob("*.tmp")))
 
+    def test_http_error_responses_redact_credentials(self):
+        handler = object.__new__(app.Handler)
+        captured = {}
+        handler._json = lambda status, payload: captured.update({"status": status, **payload})
+        handler._error(RuntimeError("Remote endpoint rejected Authorization: Bearer private-error-token"))
+        self.assertEqual(captured["status"], 400)
+        self.assertNotIn("private-error-token", captured["error"])
+        self.assertIn("[REDACTED]", captured["error"])
+
     def test_log_redaction_masks_common_credentials(self):
         message = (
             "Authorization: Bearer private-bearer-value; "
