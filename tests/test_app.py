@@ -341,6 +341,26 @@ class ManagerUnitTests(unittest.TestCase):
         self.assertFalse(app.local_http_request_allowed("127.0.0.1:9999"))
         self.assertFalse(app.local_http_request_allowed("127.0.0.1", "http://localhost:8766"))
 
+    def test_extension_install_rejects_symlinked_install_root(self):
+        import base64
+
+        with tempfile.TemporaryDirectory(prefix="manager-extension-root-link-") as folder:
+            root = Path(folder)
+            outside = root / "outside"
+            outside.mkdir()
+            linked_root = root / "specialized_integrations"
+            try:
+                linked_root.symlink_to(outside, target_is_directory=True)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) in {5, 1314} or getattr(exc, "errno", None) in {1, 13, 95}:
+                    self.skipTest("This environment does not permit creating directory symlinks.")
+                raise
+            encoded = base64.b64encode(b"not a zip archive").decode("ascii")
+            with patch.object(app, "USER_EXTENSIONS_DIR", linked_root):
+                with self.assertRaisesRegex(ValueError, "install directory must be a real directory"):
+                    app.install_extension_zip(encoded)
+            self.assertEqual(list(outside.iterdir()), [])
+
     def test_extension_catalog_ignores_symlinked_packages_and_referenced_files(self):
         with tempfile.TemporaryDirectory(prefix="manager-extension-links-") as folder:
             root = Path(folder)
