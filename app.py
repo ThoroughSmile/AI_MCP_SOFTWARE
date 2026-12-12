@@ -15,6 +15,7 @@ import base64
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import queue
 import re
@@ -249,19 +250,38 @@ def normalize_field(field: dict[str, Any]) -> dict[str, Any] | None:
     ftype = str(field.get("type", "text"))
     if not field.get("key") or ftype not in {"text", "password", "url", "number", "range", "select", "checkbox", "textarea"}:
         return None
+    default_value = field.get("default", "")
+    if ftype in {"number", "range"}:
+        if default_value not in (None, ""):
+            try:
+                default_value = float(default_value)
+                if not math.isfinite(default_value):
+                    default_value = ""
+            except (TypeError, ValueError):
+                default_value = ""
+        else:
+            default_value = ""
+    else:
+        default_value = "" if default_value is None else str(default_value)[:2_000]
+
     out = {
         "key": key,
         "label": str(field.get("label", key))[:100],
         "type": ftype,
-        "default": field.get("default", ""),
+        "default": default_value,
         "help": str(field.get("help", ""))[:500],
     }
     if ftype in {"number", "range"}:
         for name, default in (("min", 0), ("max", 100), ("step", 1)):
             try:
-                out[name] = float(field.get(name, default))
+                numeric = float(field.get(name, default))
+                out[name] = numeric if math.isfinite(numeric) else float(default)
             except (TypeError, ValueError):
-                out[name] = default
+                out[name] = float(default)
+        if out["min"] > out["max"]:
+            out["min"], out["max"] = 0.0, 100.0
+        if out["step"] <= 0:
+            out["step"] = 1.0
         out["suffix"] = str(field.get("suffix", ""))[:30]
     if ftype == "select":
         opts = field.get("options", [])
