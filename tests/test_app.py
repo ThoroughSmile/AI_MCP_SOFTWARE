@@ -1,3 +1,4 @@
+import http.client
 import json
 import os
 import queue
@@ -644,6 +645,45 @@ class ManagerUnitTests(unittest.TestCase):
                     app.install_extension_zip(encoded)
 
 
+    def test_add_remote_mcp_does_not_return_bearer_token(self):
+        with tempfile.TemporaryDirectory(prefix="manager-add-remote-secret-") as folder:
+            root = Path(folder)
+            config_path = root / "config.json"
+            server = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            token = "private-remote-mcp-token"
+            try:
+                with (
+                    patch.object(app, "DATA_DIR", root),
+                    patch.object(app, "CONFIG_PATH", config_path),
+                    patch.object(app, "USER_EXTENSIONS_DIR", root / "specialized_integrations"),
+                    patch.object(app, "PORT", server.server_port),
+                    patch.object(app, "apply_server_to_lmstudio", return_value={}),
+                ):
+                    connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                    payload = json.dumps({
+                        "name": "Private remote MCP",
+                        "url": "https://example.invalid/mcp",
+                        "token": token,
+                    })
+                    connection.request(
+                        "POST", "/api/add-remote", payload,
+                        headers={"Content-Type": "application/json"},
+                    )
+                    response = connection.getresponse()
+                    body = response.read().decode("utf-8")
+                    connection.close()
+                    self.assertEqual(response.status, 200, body)
+                    payload = json.loads(body)
+                    self.assertEqual(payload["server"]["id"], "private-remote-mcp")
+                    self.assertNotIn(token, body)
+                    saved = app.load_config()["servers"][0]
+                    self.assertEqual(saved["headers"]["Authorization"], f"Bearer {token}")
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
     def test_remote_mcp_probe_performs_streamable_http_handshake_and_discovers_tools(self):
         requests_seen = []
 
