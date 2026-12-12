@@ -133,24 +133,26 @@ def assert_real_directory(path: Path, label: str, *, create: bool = False) -> No
         raise ValueError(f"{label} must be a real directory, not a symbolic link or file.")
 
 
-def assert_regular_file(path: Path, label: str) -> bool:
+def assert_regular_file(path: Path, label: str, *, max_size: int | None = None) -> bool:
     try:
         info = path.lstat()
     except FileNotFoundError:
         return False
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
         raise ValueError(f"{label} must be a regular file, not a symbolic link or directory.")
+    if max_size is not None and info.st_size > max_size:
+        raise ValueError(f"{label} exceeds the {max_size // (1024 * 1024)} MB size limit.")
     return True
 
 
 def ensure_storage() -> None:
     assert_real_directory(DATA_DIR, "MCP Manager data directory", create=True)
     assert_real_directory(USER_EXTENSIONS_DIR, "Specialized integration install directory", create=True)
-    if not assert_regular_file(CONFIG_PATH, "MCP Manager configuration file"):
+    if not assert_regular_file(CONFIG_PATH, "MCP Manager configuration file", max_size=4 * 1024 * 1024):
         try:
             with CONFIG_PATH.open("x", encoding="utf-8") as config_file:
                 json.dump(DEFAULT_CONFIG, config_file, indent=2)
-                config_file.write("\\n")
+                config_file.write("\n")
         except FileExistsError:
             assert_regular_file(CONFIG_PATH, "MCP Manager configuration file")
 
