@@ -653,12 +653,17 @@ class ManagerUnitTests(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             token = "private-remote-mcp-token"
+            original_request_validator = app.local_http_request_allowed
             try:
                 with (
                     patch.object(app, "DATA_DIR", root),
                     patch.object(app, "CONFIG_PATH", config_path),
                     patch.object(app, "USER_EXTENSIONS_DIR", root / "specialized_integrations"),
-                    patch.object(app, "PORT", server.server_port),
+                    patch.object(
+                        app,
+                        "local_http_request_allowed",
+                        side_effect=lambda host, origin=None: original_request_validator(host, origin, server.server_port),
+                    ),
                     patch.object(app, "apply_server_to_lmstudio", return_value={}),
                 ):
                     connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
