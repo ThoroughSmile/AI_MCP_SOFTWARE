@@ -108,12 +108,12 @@ def redact_sensitive_text(value: Any) -> str:
     patterns = (
         (r"(?i)\bBearer\s+[^\s\"',;]+", "Bearer [REDACTED]"),
         (
-            r"(?i)\b(authorization|proxy-authorization|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|passwd|secret)(\s*[:=]\s*)(?:Bearer\s+)?(?:\"[^\"]*\"|'[^']*'|[^\s,;&}]+)",
+            r"(?i)\b(authorization|proxy-authorization|x-api-key|cookie|set-cookie|api[_-]?key|api[_-]?token|access[_-]?token|refresh[_-]?token|client[_-]?secret|token|password|passwd|secret)(\s*[:=]\s*)(?:(?:Bearer|Basic)\s+)?(?:\"[^\"]*\"|'[^']*'|[^\s,;&}]+)",
             r"\1\2[REDACTED]",
         ),
         (r"(?i)(https?://)[^/\s:@]+:[^@\s/]+@", r"\1[REDACTED]@"),
         (
-            r"(?i)(--(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|secret)(?:=|\s+))[^\s]+",
+            r"(?i)(--(?:api[_-]?key|api[_-]?token|auth[_-]?token|access[_-]?token|refresh[_-]?token|token|password|secret)(?:=|\s+))[^\s]+",
             r"\1[REDACTED]",
         ),
     )
