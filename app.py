@@ -1784,6 +1784,8 @@ def read_unified_workspace_settings(server: dict[str, Any]) -> dict[str, Any] | 
     else:
         if stat.S_ISLNK(settings_info.st_mode) or not stat.S_ISREG(settings_info.st_mode):
             raise ValueError("Unified MCP workspace settings must be a regular file, not a symbolic link.")
+        if settings_info.st_size > 64 * 1024:
+            raise ValueError("Unified MCP workspace settings exceed the 64 KB size limit.")
         exists = True
     if exists:
         raw = json.loads(settings_path.read_text(encoding="utf-8"))
