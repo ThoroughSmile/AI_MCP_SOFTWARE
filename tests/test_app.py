@@ -197,7 +197,7 @@ class ManagerUnitTests(unittest.TestCase):
                 "    elif method == 'tools/call':\n"
                 "        print('TOOL_CALL_REACHED', file=sys.stderr, flush=True)\n"
                 "        result = {'content': [{'type': 'text', 'text': request['params']['name'] + ' ran'}]}\n"
-                "        print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)\n",
                 encoding="utf-8",
             )
             config = {
