@@ -2670,7 +2670,14 @@ class Handler(BaseHTTPRequestHandler):
                     registered = True
                 except Exception as exc:
                     log("WARNING", f"Remote MCP '{name}' was saved but not linked to LM Studio: {exc}")
-                self._json(200, {"server": record, "registered": registered})
+                self._json(200, {
+                    "server": {
+                        "id": record["id"],
+                        "name": record["name"],
+                        "transport": record["transport"],
+                    },
+                    "registered": registered,
+                })
                 return
             if path == "/api/servers":
                 cfg = load_config()
