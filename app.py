@@ -2434,7 +2434,7 @@ function workspaceControlsHtml(s){
  const operatorSelected=ws.permission_mode==='operator'?'selected':'';
  const restrictedSelected=ws.access_mode==='restricted'?'selected':'';
  const unrestrictedSelected=ws.access_mode==='unrestricted'?'selected':'';
- const error=ws.valid===false?'<div class="notice warn">Workspace settings need attention: '+esc(ws.error||'Invalid settings')+'. Choose a valid folder and save to repair them.</div>':'';
+ const error=ws.valid===false?'<div class="notice warn">Workspace settings need attention: '+esc(ws.error||'Invalid settings')+'. Review the settings file and its parent folder before saving; unsafe paths are not overwritten automatically.</div>':'';
  const status=ws.access_mode==='restricted'?'Restricted to the selected folder. Absolute paths outside it are rejected.':'Unrestricted access is enabled. The model can address other folders available to this account.';
  return `<div class="panel"><div class="section-head" style="margin-top:0"><div><h2>Workspace and read settings</h2><p>Choose exactly which folder the model can access and how much source one read call can return.</p></div><span class="status ${ws.access_mode==='restricted'?'good':'warn'}">${ws.access_mode==='restricted'?'Restricted':'Unrestricted'}</span></div>${error}
  <div class="field"><label>Workspace folder</label><div class="row"><input id="workspaceRoot_${esc(s.id)}" style="flex:1;min-width:0" value="${esc(root)}" placeholder="Choose the project folder"><button class="btn small" onclick="pickWorkspaceFolder('${esc(s.id)}')">Browse</button></div><small>This is the actual allowed root, not the MCP installation folder.</small></div>
