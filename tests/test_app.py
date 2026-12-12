@@ -146,6 +146,43 @@ class ManagerUnitTests(unittest.TestCase):
         self.assertEqual((invalid_bounds["min"], invalid_bounds["max"]), (0.0, 100.0))
         self.assertEqual(invalid_bounds["step"], 1.0)
         json.dumps(invalid_bounds, allow_nan=False)
+    def test_public_server_state_omits_command_and_endpoint_details(self):
+        secret_arg = "private-token-in-command-arguments"
+        record = app.public_server_record({
+            "id": "private-server",
+            "name": "Private server",
+            "transport": "stdio",
+            "enabled": True,
+            "command": "private-executable",
+            "args": ["--token", secret_arg],
+            "cwd": "C:/private/project",
+            "env": {"SECRET": "private-env-value"},
+            "url": "https://private.example.invalid/mcp",
+            "headers": {"Authorization": "Bearer private-header-value"},
+            "lmstudio_extra": {"private-extra": "must-not-appear"},
+            "lmstudio_registered": True,
+            "tools": [{"name": "read", "description": "Read files", "private": "discard"}],
+            "disabled_tools": ["write"],
+            "last_test_tool_count": 1,
+        })
+        serialized = json.dumps(record)
+        for private_value in (
+            secret_arg,
+            "private-executable",
+            "C:/private/project",
+            "private.example.invalid",
+            "private-env-value",
+            "private-header-value",
+            "must-not-appear",
+        ):
+            self.assertNotIn(private_value, serialized)
+        self.assertEqual(record["id"], "private-server")
+        self.assertEqual(record["tools"], [{"name": "read", "description": "Read files"}])
+        self.assertEqual(record["disabled_tools"], ["write"])
+        self.assertTrue(record["registered"])
+        self.assertTrue(record["has_env"])
+        self.assertTrue(record["has_headers"])
+
     def test_public_state_does_not_expose_integration_install_paths(self):
         with (
             patch.object(app, "load_config", return_value={"servers": [], "settings": {}}),
