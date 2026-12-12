@@ -2947,8 +2947,11 @@ def run_stdio_proxy(server_id: str) -> int:
     def current_disabled_tools() -> set[str]:
         latest = load_config()
         entry = next((item for item in latest["servers"] if item.get("id") == server_id), None)
-        if not entry or entry.get("transport") != "stdio" or not entry.get("enabled", True):
-            raise RuntimeError("The MCP is missing or disabled in the current Manager configuration.")
+        if not entry or entry.get("transport") != "stdio":
+            raise RuntimeError("The MCP is missing or is no longer a local stdio server in the current Manager configuration.")
+        enabled = entry.get("enabled", True)
+        if not isinstance(enabled, bool) or not enabled:
+            raise RuntimeError("The MCP is disabled or has an invalid enabled flag in the current Manager configuration.")
         disabled = entry.get("disabled_tools", [])
         if not isinstance(disabled, list) or any(not isinstance(name, str) or not name for name in disabled):
             raise RuntimeError("The MCP tool permission list is invalid.")
