@@ -380,6 +380,23 @@ class ManagerUnitTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "symbolic link"):
                     app.install_extension_zip(encoded)
 
+    def test_manifest_paths_reject_windows_aliases_and_invalid_components(self):
+        for value in ("folder/NUL.txt", "folder/COM1.py", "folder/file.txt:stream", "folder/trailing./x", "folder/bad?.txt"):
+            with self.subTest(value=value):
+                self.assertIsNone(app.safe_relative_path(value))
+        self.assertEqual(str(app.safe_relative_path("dashboard/index.html")), "dashboard/index.html")
+
+    def test_extension_archive_rejects_case_colliding_paths(self):
+        with tempfile.TemporaryDirectory(prefix="manager-zip-case-") as folder:
+            archive_path = Path(folder) / "case-collision.zip"
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                archive.writestr("manifest.json", json.dumps({"id": "sample", "name": "Sample"}))
+                archive.writestr("Manifest.json", json.dumps({"id": "other", "name": "Other"}))
+            import base64
+            encoded = base64.b64encode(archive_path.read_bytes()).decode("ascii")
+            with patch.object(app, "DATA_DIR", Path(folder)):
+                with self.assertRaisesRegex(ValueError, "case-colliding"):
+                    app.install_extension_zip(encoded)
     def test_extension_archive_rejects_excessive_entry_count(self):
         with tempfile.TemporaryDirectory(prefix="manager-zip-many-") as folder:
             archive_path = Path(folder) / "many.zip"
