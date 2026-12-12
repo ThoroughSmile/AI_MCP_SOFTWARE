@@ -1872,6 +1872,28 @@ def unified_workspace_location(server: dict[str, Any]) -> tuple[Path, Path, dict
     return project_dir, settings_path, env
 
 
+def assert_unified_workspace_settings_path(settings_path: Path, *, create_directory: bool = False) -> bool:
+    """Validate the settings directory and file without following symbolic links."""
+    try:
+        directory_info = settings_path.parent.lstat()
+    except FileNotFoundError:
+        if not create_directory:
+            return False
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
+        directory_info = settings_path.parent.lstat()
+    if stat.S_ISLNK(directory_info.st_mode) or not stat.S_ISDIR(directory_info.st_mode):
+        raise ValueError("Unified MCP workspace settings directory must be a real directory, not a symbolic link.")
+    try:
+        settings_info = settings_path.lstat()
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(settings_info.st_mode) or not stat.S_ISREG(settings_info.st_mode):
+        raise ValueError("Unified MCP workspace settings must be a regular file, not a symbolic link.")
+    if settings_info.st_size > 64 * 1024:
+        raise ValueError("Unified MCP workspace settings exceed the 64 KB size limit.")
+    return True
+
+
 def read_unified_workspace_settings(server: dict[str, Any]) -> dict[str, Any] | None:
     """Read and validate the Unified MCP settings without changing the file."""
     location = unified_workspace_location(server)
@@ -1885,16 +1907,7 @@ def read_unified_workspace_settings(server: dict[str, Any]) -> dict[str, Any] | 
         fallback_root = project_dir / fallback_root
     fallback_root = Path(os.path.abspath(fallback_root))
 
-    try:
-        settings_info = settings_path.lstat()
-    except FileNotFoundError:
-        exists = False
-    else:
-        if stat.S_ISLNK(settings_info.st_mode) or not stat.S_ISREG(settings_info.st_mode):
-            raise ValueError("Unified MCP workspace settings must be a regular file, not a symbolic link.")
-        if settings_info.st_size > 64 * 1024:
-            raise ValueError("Unified MCP workspace settings exceed the 64 KB size limit.")
-        exists = True
+    exists = assert_unified_workspace_settings_path(settings_path)
     if exists:
         raw = json.loads(settings_path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
@@ -2009,6 +2022,9 @@ def set_unified_workspace_permission(server: dict[str, Any], permission_mode: st
     current = read_unified_workspace_settings(server)
     if not current:
         raise ValueError("This is not a supported local Unified MCP server.")
+    exists_now = assert_unified_workspace_settings_path(current["settings_path"], create_directory=True)
+    if exists_now != current["exists"]:
+        raise ValueError("Unified MCP workspace settings changed while the control update was being prepared. Refresh and try again.")
     settings = dict(current["settings"])
     settings["permissionMode"] = permission_mode
     backup = atomic_json_write(
@@ -2032,20 +2048,12 @@ def set_unified_workspace_settings(server: dict[str, Any], payload: dict[str, An
         raise ValueError("This is not a supported local Unified MCP server.")
     project_dir, settings_path, env = location
     fallback_root = env.get("WORKSPACE_ROOT", "").strip() or str(project_dir)
-    try:
-        current = read_unified_workspace_settings(server)
-    except Exception:
-        current = {
-            "settings": {
-                "schemaVersion": 2, "accessMode": "restricted",
-                "workspaceRoot": fallback_root, "allowedRoot": fallback_root, "permissionMode": "safe",
-                "maxReadLines": 500, "maxReadChars": 32000,
-            },
-            "exists": settings_path.is_file(),
-            "workspace_root": fallback_root,
-        }
+    current = read_unified_workspace_settings(server)
     if not current:
         raise ValueError("This is not a supported local Unified MCP server.")
+    exists_now = assert_unified_workspace_settings_path(settings_path, create_directory=True)
+    if exists_now != current["exists"]:
+        raise ValueError("Unified MCP workspace settings changed while the control update was being prepared. Refresh and try again.")
 
     access_mode = str(payload.get("access_mode", current["settings"].get("accessMode", "restricted"))).strip().lower()
     permission_mode = str(payload.get("permission_mode", current["settings"].get("permissionMode", "safe"))).strip().lower()
