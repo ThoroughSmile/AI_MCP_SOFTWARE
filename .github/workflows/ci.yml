@@ -2,7 +2,7 @@ name: MCP Manager checks
 
 on:
   push:
-    branches: [main]
+    branches: [main, "stage1/**"]
   pull_request:
     branches: [main]
 
@@ -23,3 +23,23 @@ jobs:
         run: python -m compileall -q .
       - name: Run automated tests
         run: python -m unittest discover -s tests -v
+
+  package:
+    name: Build restored MCP Manager package
+    runs-on: ubuntu-latest
+    needs: tests
+    steps:
+      - uses: actions/checkout@v4
+      - name: Assemble minimal release package
+        run: |
+          mkdir -p MCP-Manager-0.4.1
+          cp app.py README.md MCP-Manager-0.4.1/
+          printf '0.4.1\n' > MCP-Manager-0.4.1/VERSION.txt
+          zip -qr MCP-Manager-0.4.1.zip MCP-Manager-0.4.1
+      - name: Upload release package
+        uses: actions/upload-artifact@v4
+        with:
+          name: MCP-Manager-0.4.1-restored
+          path: MCP-Manager-0.4.1.zip
+          if-no-files-found: error
+          retention-days: 30
