@@ -1346,4 +1346,4 @@ class ManagerCoreInterfaceRegressionTests(unittest.TestCase):
         self.assertIn('No Unified MCP memory store found', app.HTML)
 
     def test_manager_release_version(self):
-        self.assertEqual(app.APP_VERSION, "0.4.1")
+        self.assertEqual(app.APP_VERSION, "1.0.0")
