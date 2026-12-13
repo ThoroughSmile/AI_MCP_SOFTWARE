@@ -39,7 +39,7 @@ jobs:
       - name: Upload release package
         uses: actions/upload-artifact@v4
         with:
-          name: UNIFIED-PROJECT-Manager-1.0.0-restored
+          name: UNIFIED-PROJECT-Manager-1.0.0
           path: UNIFIED-PROJECT-Manager-1.0.0.zip
           if-no-files-found: error
           retention-days: 30
