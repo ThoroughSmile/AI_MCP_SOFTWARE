@@ -1325,3 +1325,25 @@ class ManagerUnitTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ManagerCoreInterfaceRegressionTests(unittest.TestCase):
+    """Protect the MCP Manager controls that were lost by using an older app.py."""
+
+    def test_unified_workspace_controls_remain_in_server_detail_ui(self):
+        self.assertIn('Maximum lines per read:', app.HTML)
+        self.assertIn('value="safe"', app.HTML)
+        self.assertIn('value="operator"', app.HTML)
+        self.assertIn('value="restricted"', app.HTML)
+        self.assertIn('value="unrestricted"', app.HTML)
+        self.assertIn('max="2000"', app.HTML)
+
+    def test_unified_memory_management_page_remains_in_navigation(self):
+        self.assertIn('data-page="memory"', app.HTML)
+        self.assertIn('id="page-memory"', app.HTML)
+        self.assertIn('id="memoryProfileList"', app.HTML)
+        self.assertIn('id="memoryList"', app.HTML)
+        self.assertIn('No Unified MCP memory store found', app.HTML)
+
+    def test_manager_release_version(self):
+        self.assertEqual(app.APP_VERSION, "1.0.0")

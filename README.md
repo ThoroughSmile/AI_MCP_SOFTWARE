@@ -1,6 +1,6 @@
-# MCP Manager 0.4.0
+# UNIFIED PROJECT — Manager v1.0.0
 
-A local-first interface for configuring MCP servers and managing the tools exposed to LM Studio.
+UNIFIED PROJECT — Manager is a local-first interface for configuring MCP servers and managing the tools exposed to LM Studio.
 
 ## Start
 
