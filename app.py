@@ -38,7 +38,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, unquote, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
-APP_NAME = "UNIFIED PROJECT — Manager"
+APP_NAME = "UNIFIED-PROJECT-Manager"
 APP_VERSION = "1.0.0"
 MCP_PROTOCOL_VERSION = "2025-11-25"
 HOST = "127.0.0.1"
